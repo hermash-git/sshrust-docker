@@ -9,7 +9,9 @@ use sshrust_plugin_sdk::api::{
 };
 use sshrust_plugin_sdk::view::{card, muted, row, text};
 
-use crate::{Container, DockerPlugin, Tab, daemon_message, is_container_ref, size};
+use crate::{
+    Container, DockerPlugin, Tab, action, caption, daemon_message, is_container_ref, size, status,
+};
 
 /// Conteneurs dessinés au plus : une page est limitée à 5 000 éléments.
 const MAX_ROWS: usize = 150;
@@ -62,7 +64,7 @@ impl Container {
     }
 
     /// En marche, en pause ou en redémarrage : `stop` a un sens, `start` non.
-    fn is_up(&self) -> bool {
+    pub(crate) fn is_up(&self) -> bool {
         matches!(self.state.as_str(), "running" | "paused" | "restarting")
     }
 }
@@ -144,6 +146,11 @@ pub struct Sample {
     pub cpu: Vec<u32>,
     pub memory: u64,
     pub limit: u64,
+    /// Mémoire en pour cent de la limite, comme `cpu` au fil des relevés.
+    pub memory_curve: Vec<u32>,
+    /// Octets reçus et envoyés, puis lus et écrits, depuis le démarrage du conteneur.
+    pub network: (u64, u64),
+    pub disk: (u64, u64),
 }
 
 impl Sample {
@@ -173,9 +180,28 @@ impl Sample {
             .unwrap_or(0);
         self.memory = memory["usage"].as_u64().unwrap_or(0).saturating_sub(cache);
         self.limit = memory["limit"].as_u64().unwrap_or(0);
+        self.memory_curve.push(u32::from(self.memory_percent()));
+        let extra = self.memory_curve.len().saturating_sub(HISTORY);
+        self.memory_curve.drain(..extra);
+        let bytes = |v: &Value| v.as_u64().unwrap_or(0);
+        self.network = (0, 0);
+        for network in json["networks"].as_object().into_iter().flatten() {
+            self.network.0 += bytes(&network.1["rx_bytes"]);
+            self.network.1 += bytes(&network.1["tx_bytes"]);
+        }
+        self.disk = (0, 0);
+        let disks = &json["blkio_stats"]["io_service_bytes_recursive"];
+        for entry in disks.as_array().into_iter().flatten() {
+            // « Read » avec cgroup v1, « read » avec v2.
+            match entry["op"].as_str() {
+                Some("Read" | "read") => self.disk.0 += bytes(&entry["value"]),
+                Some("Write" | "write") => self.disk.1 += bytes(&entry["value"]),
+                _ => {}
+            }
+        }
     }
 
-    fn memory_percent(&self) -> u8 {
+    pub(crate) fn memory_percent(&self) -> u8 {
         (self.memory.saturating_mul(100))
             .checked_div(self.limit)
             .unwrap_or(0)
@@ -250,27 +276,17 @@ impl List {
         self.live.pending.clear();
     }
 
-    fn is_busy(&self, id: &str) -> bool {
+    pub(crate) fn is_live(&self) -> bool {
+        self.live.on
+    }
+
+    pub(crate) fn sample(&self, id: &str) -> Option<&Sample> {
+        self.live.samples.get(id)
+    }
+
+    pub(crate) fn is_busy(&self, id: &str) -> bool {
         self.jobs.queue.iter().any(|(_, c)| c == id)
             || self.jobs.pending.values().any(|(_, c)| c == id)
-    }
-}
-
-fn action(id: String, icon: Icon, label: &str, style: ButtonStyle, compact: bool) -> View {
-    View::Action {
-        id,
-        icon,
-        label: label.into(),
-        style,
-        compact,
-        enabled: true,
-    }
-}
-
-fn status(text: impl Into<String>, tone: Tone) -> View {
-    View::Status {
-        text: text.into(),
-        tone,
     }
 }
 
@@ -307,7 +323,7 @@ impl DockerPlugin {
         self.containers.iter().find(|c| c.id == id)
     }
 
-    fn next_id(&mut self, prefix: &str) -> String {
+    pub(crate) fn next_id(&mut self, prefix: &str) -> String {
         self.seq += 1;
         format!("{prefix}-{}", self.seq)
     }
@@ -339,6 +355,11 @@ impl DockerPlugin {
         match event {
             UiEvent::Input { id, value } if id == "search" => {
                 self.list.search = value.clone();
+                Some(Vec::new())
+            }
+            // Entrée fait réafficher la valeur du plugin : elle doit être à jour.
+            UiEvent::Submit { id } if id == "search" => {
+                self.list.search_shown = self.list.search.clone();
                 Some(Vec::new())
             }
             UiEvent::Select { id, value } if id == "filter" => {
@@ -456,7 +477,7 @@ impl DockerPlugin {
 
     fn run(&mut self, verb: Verb, ids: Vec<String>) -> Vec<Request> {
         for id in ids {
-            if !self.list.is_busy(&id) {
+            if !self.is_busy(&id) {
                 self.list.checked.remove(&id);
                 self.list.jobs.queue.push_back((verb, id));
             }
@@ -590,7 +611,7 @@ impl DockerPlugin {
     }
 
     /// La liste vient d'être lue : cases et relevés des conteneurs disparus oubliés, puis
-    /// relevé des conteneurs affichés (sauf derrière une fiche).
+    /// relevé des conteneurs affichés.
     pub(crate) fn list_read(&mut self) -> Vec<Request> {
         let running: BTreeSet<&String> = self
             .containers
@@ -604,18 +625,32 @@ impl DockerPlugin {
         if !self.list.live.on {
             return Vec::new();
         }
-        if self.detail.is_some() {
-            return vec![self.next_round()];
-        }
         if !self.list.live.pending.is_empty() {
             return Vec::new();
         }
-        self.list.live.queue = self
-            .shown()
-            .into_iter()
-            .filter(|c| c.state == "running" && !self.list.closed.contains(&c.project))
-            .map(|c| c.id.clone())
-            .collect();
+        self.start_round()
+    }
+
+    /// Relevé de ce qui est affiché : la liste, ou le seul conteneur de la fiche.
+    pub(crate) fn start_round(&mut self) -> Vec<Request> {
+        if !self.list.live.on {
+            return Vec::new();
+        }
+        self.list.live.queue = if self.form.is_some() {
+            VecDeque::new()
+        } else if let Some(detail) = &self.detail {
+            self.container(&detail.id)
+                .filter(|c| c.state == "running")
+                .map(|c| c.id.clone())
+                .into_iter()
+                .collect()
+        } else {
+            self.shown()
+                .into_iter()
+                .filter(|c| c.state == "running" && !self.list.closed.contains(&c.project))
+                .map(|c| c.id.clone())
+                .collect()
+        };
         self.next_samples().0
     }
 
@@ -671,7 +706,7 @@ impl DockerPlugin {
         format!("code {code} · il y a {}", french_duration(time))
     }
 
-    fn percent(&self, tenths: u32) -> String {
+    pub(crate) fn percent(&self, tenths: u32) -> String {
         let text = format!("{}.{} %", tenths / 10, tenths % 10);
         if self.english {
             text
@@ -746,11 +781,21 @@ impl DockerPlugin {
                     selected: self.list.filter.id().into(),
                 },
             ],
-            end: vec![View::Toggle {
-                id: "live".into(),
-                label: self.tr("Direct", "Live").into(),
-                value: self.list.live.on,
-            }],
+            end: vec![
+                View::Toggle {
+                    id: "live".into(),
+                    label: self.tr("Direct", "Live").into(),
+                    value: self.list.live.on,
+                },
+                View::Action {
+                    id: "new".into(),
+                    icon: Icon::Plus,
+                    label: self.tr("Nouveau", "New").into(),
+                    style: ButtonStyle::Primary,
+                    compact: false,
+                    enabled: self.deploy.as_ref().is_none_or(|d| !d.is_running()),
+                },
+            ],
         }
     }
 
@@ -798,7 +843,7 @@ impl DockerPlugin {
             });
         }
         end.push(action(
-            "bulk-clear".into(),
+            "bulk-clear",
             Icon::Close,
             self.tr("Tout décocher", "Clear selection"),
             ButtonStyle::Ghost,
@@ -859,14 +904,14 @@ impl DockerPlugin {
         }
         children.push(row(vec![
             action(
-                "ask-ok".into(),
+                "ask-ok",
                 icon,
                 self.tr("Confirmer", "Confirm"),
                 style,
                 false,
             ),
             action(
-                "ask-cancel".into(),
+                "ask-cancel",
                 Icon::Close,
                 self.tr("Annuler", "Cancel"),
                 ButtonStyle::Secondary,
@@ -961,8 +1006,7 @@ impl DockerPlugin {
     }
 
     fn container_row(&self, c: &Container) -> GridRow {
-        let caption = |content: String| text(content, TextStyle::Caption);
-        let state = if self.list.is_busy(&c.id) {
+        let state = if self.is_busy(&c.id) {
             status(self.tr("En cours…", "Working…"), Tone::Info)
         } else {
             let (label, tone) = self.state_of(c);
@@ -986,7 +1030,7 @@ impl DockerPlugin {
                     caption(self.percent(last)),
                 ],
             },
-            None => caption("—".into()),
+            None => caption("—"),
         };
         let memory = match sample {
             Some(sample) => {
@@ -1005,7 +1049,7 @@ impl DockerPlugin {
                     ],
                 }
             }
-            None => caption("—".into()),
+            None => caption("—"),
         };
         GridRow {
             id: c.id.clone(),
@@ -1032,7 +1076,7 @@ impl DockerPlugin {
     }
 
     fn row_actions(&self, c: &Container) -> Vec<View> {
-        let enabled = !self.list.is_busy(&c.id);
+        let enabled = !self.is_busy(&c.id);
         let one = |word: &str, icon, label: &str, style| View::Action {
             id: format!("do:{word}:{}", c.id),
             icon,
@@ -1082,12 +1126,18 @@ impl DockerPlugin {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use sshrust_plugin_sdk::Plugin;
     use sshrust_plugin_sdk::api::{Event, Permission, Response};
 
-    fn container(id: &str, name: &str, state: &str, status: &str, project: &str) -> Value {
+    pub(crate) fn container(
+        id: &str,
+        name: &str,
+        state: &str,
+        status: &str,
+        project: &str,
+    ) -> Value {
         serde_json::json!({
             "Id": id, "Names": [format!("/{name}")], "Image": format!("{name}:1"),
             "State": state, "Status": status, "Ports": [],
@@ -1104,7 +1154,7 @@ mod tests {
         ])
     }
 
-    fn calls(response: &Response) -> Vec<(String, String)> {
+    pub(crate) fn calls(response: &Response) -> Vec<(String, String)> {
         response
             .requests
             .iter()
@@ -1117,14 +1167,14 @@ mod tests {
             .collect()
     }
 
-    fn timer(response: &Response) -> Option<u32> {
+    pub(crate) fn timer(response: &Response) -> Option<u32> {
         response.requests.iter().find_map(|r| match r {
             Request::Timer { seconds, .. } => Some(*seconds),
             _ => None,
         })
     }
 
-    fn reply(plugin: &mut DockerPlugin, id: &str, status: u16, body: &str) -> Response {
+    pub(crate) fn reply(plugin: &mut DockerPlugin, id: &str, status: u16, body: &str) -> Response {
         plugin.handle(Event::DockerReply {
             id: id.into(),
             status,
@@ -1132,16 +1182,16 @@ mod tests {
         })
     }
 
-    fn ui(plugin: &mut DockerPlugin, event: UiEvent) -> Response {
+    pub(crate) fn ui(plugin: &mut DockerPlugin, event: UiEvent) -> Response {
         plugin.handle(Event::Ui(event))
     }
 
-    fn click(plugin: &mut DockerPlugin, id: &str) -> Response {
+    pub(crate) fn click(plugin: &mut DockerPlugin, id: &str) -> Response {
         ui(plugin, UiEvent::Click { id: id.into() })
     }
 
     /// Plugin ouvert, et la réponse à la première liste.
-    fn opened(list: &Value) -> (DockerPlugin, Response) {
+    pub(crate) fn opened(list: &Value) -> (DockerPlugin, Response) {
         let mut plugin = DockerPlugin::default();
         plugin.handle(Event::Init {
             api: "0.5".into(),
@@ -1157,7 +1207,7 @@ mod tests {
         (plugin, read)
     }
 
-    fn page(response: &Response) -> String {
+    pub(crate) fn page(response: &Response) -> String {
         serde_json::to_string(response.view.as_ref().expect("page")).unwrap()
     }
 
@@ -1165,6 +1215,9 @@ mod tests {
         serde_json::json!({
             "cpu_stats": {"cpu_usage": {"total_usage": total}, "system_cpu_usage": system, "online_cpus": 4},
             "memory_stats": {"usage": 300, "limit": 1000, "stats": {"inactive_file": 100}},
+            "networks": {"eth0": {"rx_bytes": 1500, "tx_bytes": 800}, "eth1": {"rx_bytes": 500, "tx_bytes": 0}},
+            "blkio_stats": {"io_service_bytes_recursive": [
+                {"op": "read", "value": 4000}, {"op": "Write", "value": 70}, {"op": "Sync", "value": 9}]},
         })
         .to_string()
     }
@@ -1181,6 +1234,8 @@ mod tests {
         let end = reply(&mut plugin, &first[1].0, 200, &stats(1000, 100_000));
         assert_eq!(timer(&end), Some(FIRST_PERIOD));
         assert!(page(&end).contains("200 B"), "mémoire sans le cache");
+        let sample = plugin.list.sample("a1").unwrap();
+        assert_eq!((sample.network, sample.disk), ((2000, 800), (4000, 70)));
 
         let tick = plugin.handle(Event::Timer { id: "live".into() });
         let list = calls(&tick)[0].clone();

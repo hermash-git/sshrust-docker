@@ -6,7 +6,9 @@ Official SSHRUST plugin: manage the Docker engine of a server **through its SSH 
 Nothing is installed on the server; SSHRUST reaches `/var/run/docker.sock` over SSH
 (`direct-streamlocal`) and the plugin never sees a secret.
 
-- Containers: grouped by compose project, search, filters, live CPU and memory, actions on a row or on several containers at once, statistics, live log.
+- Containers: grouped by compose project, search, filters, live CPU and memory, actions on a row or on several containers at once.
+- Container card: live log (search, alerts only, pause, times), CPU, memory, network and disk, variables (masked until you ask), mounts, networks, processes; rename, change limits, pause, kill, delete.
+- New container, or edit and recreate one: image, command, ports, volumes, variables, limits. The new container is prepared first; if it is refused or stops at once, the old one is put back.
 - Images, volumes, networks: list, delete (two clicks).
 - Compose projects: list, `up -d`, restart, pull, `down` (two clicks), with the command output.
 - "Shell" in a running container: SSHRUST asks you, then opens a terminal tab with `docker exec -it`.
@@ -18,6 +20,7 @@ Permissions: `docker` (given host by host; Docker access is root access on that 
 
 Build: `cargo build --release --target wasm32-unknown-unknown`.
 Tests: `cargo test`.
+Try it before a release: `sh scripts/install-dev.sh` (Linux, macOS) or `powershell -ExecutionPolicy Bypass -File scripts\install-dev.ps1` (Windows).
 
 Developed here, apart from the SSHRUST repository: work goes to the `dev` branch, `main` holds what is published.
 Version 0.3.0 needs a SSHRUST with plugin API 0.5 (later than v0.4.1). A tag `vX.Y.Z` builds, signs (SSHRUST plugins key) and publishes a release.

@@ -6,6 +6,9 @@
 //! qui vient du serveur (noms, identifiants) est revérifié avant d'entrer dans un chemin.
 
 mod containers;
+mod deploy;
+mod detail;
+mod form;
 
 use std::collections::BTreeMap;
 
@@ -17,10 +20,9 @@ use sshrust_plugin_sdk::api::{
 };
 use sshrust_plugin_sdk::view::{button, card, column, muted, row, table, text};
 
-/// Lignes de journal gardées à l'écran.
-pub const MAX_LOG_LINES: usize = 500;
-/// Lignes demandées au démarrage d'un suivi de journal.
-pub const LOG_TAIL: u32 = 200;
+use deploy::Deploy;
+use detail::Detail;
+use form::Form;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Tab {
@@ -74,22 +76,6 @@ pub struct Project {
     pub files: Vec<String>,
 }
 
-/// Ce qui est affiché à droite du tableau des conteneurs.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Detail {
-    pub id: String,
-    /// Suppression demandée : le bouton devient « Confirmer ».
-    pub confirm_remove: bool,
-    pub logs: Vec<String>,
-    /// Suivi de journal en cours (identifiant de la demande).
-    pub following: Option<String>,
-    /// Fin de ligne reçue sans saut de ligne (attend la suite).
-    pub partial: String,
-    pub stats: Option<String>,
-    /// Dernier état connu (la liste peut ne plus le montrer).
-    pub known: Option<Container>,
-}
-
 #[derive(Debug, Default)]
 pub struct DockerPlugin {
     english: bool,
@@ -113,6 +99,12 @@ pub struct DockerPlugin {
     selected: Option<String>,
     confirm_remove: bool,
     detail: Option<Detail>,
+    /// « Nouveau conteneur » ou « Modifier et recréer » ouvert.
+    form: Option<Form>,
+    /// État du conteneur à recréer, en attendant son image.
+    pending_inspect: Value,
+    /// Création ou remplacement en cours, ou son échec encore affiché.
+    deploy: Option<Deploy>,
     /// Requête en cours par usage : une réponse plus ancienne est ignorée.
     waiting: BTreeMap<&'static str, String>,
     seq: u64,
@@ -287,16 +279,6 @@ impl DockerPlugin {
         requests
     }
 
-    fn stop_following(&mut self) -> Vec<Request> {
-        let Some(detail) = &mut self.detail else {
-            return Vec::new();
-        };
-        match detail.following.take() {
-            Some(id) => vec![Request::DockerCancel { id }],
-            None => Vec::new(),
-        }
-    }
-
     /// Choix d'un hôte : tout ce qui concernait le précédent est oublié.
     fn choose_host(&mut self, host: Option<u64>) -> Vec<Request> {
         let mut requests = self.stop_following();
@@ -310,6 +292,7 @@ impl DockerPlugin {
         self.projects.clear();
         self.compose_log.clear();
         self.detail = None;
+        self.form = None;
         self.selected = None;
         self.confirm_remove = false;
         self.waiting.clear();
@@ -327,79 +310,29 @@ impl DockerPlugin {
         requests
     }
 
-    fn open_container(&mut self, id: String) -> Vec<Request> {
-        self.list.hide();
-        let mut requests = self.stop_following();
-        let known = self.containers.iter().find(|c| c.id == id).cloned();
-        self.detail = Some(Detail {
-            id: id.clone(),
-            known,
-            ..Detail::default()
-        });
-        requests.extend(self.follow_logs(&id));
-        requests
-    }
-
-    fn follow_logs(&mut self, id: &str) -> Option<Request> {
-        let host = self.host?;
-        self.seq += 1;
-        let stream = format!("logs-{}", self.seq);
-        let detail = self.detail.as_mut()?;
-        detail.logs.clear();
-        detail.partial.clear();
-        detail.following = Some(stream.clone());
-        Some(Request::DockerStream {
-            id: stream,
-            host,
-            path: format!(
-                "/containers/{id}/logs?follow=1&stdout=1&stderr=1&tail={LOG_TAIL}&timestamps=0"
-            ),
-        })
-    }
-
-    fn container_action(&mut self, action: &str) -> Vec<Request> {
-        let Some(id) = self.detail.as_ref().map(|d| d.id.clone()) else {
-            return Vec::new();
+    /// Événements du formulaire ; `false` = pas pour lui.
+    fn form_ui(&mut self, event: &UiEvent) -> bool {
+        let Some(form) = &mut self.form else {
+            return false;
         };
-        match action {
-            "start" | "stop" | "restart" => {
-                if let Some(detail) = &mut self.detail {
-                    detail.stats = None;
-                    detail.confirm_remove = false;
-                }
-                self.call("action", "POST", format!("/containers/{id}/{action}"))
-                    .into_iter()
-                    .collect()
-            }
-            "remove" => {
-                let detail = self.detail.as_mut().expect("detail");
-                if !detail.confirm_remove {
-                    detail.confirm_remove = true;
-                    return Vec::new();
-                }
-                self.call("remove", "DELETE", format!("/containers/{id}"))
-                    .into_iter()
-                    .collect()
-            }
-            "stats" => self
-                .call(
-                    "stats",
-                    "GET",
-                    format!("/containers/{id}/stats?stream=false"),
-                )
-                .into_iter()
-                .collect(),
-            "logs" => self.follow_logs(&id).into_iter().collect(),
-            "shell" => self
-                .containers
-                .iter()
-                .find(|c| c.id == id)
-                .or(self.detail.as_ref().and_then(|d| d.known.as_ref()))
-                .map(|c| self.shell(c))
-                .unwrap_or_default(),
-            "logs-stop" => self.stop_following(),
-            _ => Vec::new(),
+        match event {
+            UiEvent::Input { id, value } => match id.strip_prefix("form:") {
+                Some(field) => form.input(field, value),
+                None => return false,
+            },
+            UiEvent::Select { id, value } => match id.strip_prefix("form:") {
+                Some(field) => form.select(field, value),
+                None => return false,
+            },
+            UiEvent::Click { id } => match id.strip_prefix("form:") {
+                Some(button) => form.click(button),
+                None => return false,
+            },
+            // Entrée fait réafficher la valeur du plugin : elle doit être à jour.
+            UiEvent::Submit { id } if id.starts_with("form:") => form.park(),
+            _ => return false,
         }
+        true
     }
 
     /// Suppression d'une image, d'un volume ou d'un réseau (deux clics).
@@ -422,6 +355,14 @@ impl DockerPlugin {
     }
 
     fn on_ui(&mut self, event: UiEvent) -> Vec<Request> {
+        if self.tab == Tab::Containers {
+            if self.form_ui(&event) {
+                return Vec::new();
+            }
+            if let Some(requests) = self.detail_ui(&event) {
+                return requests;
+            }
+        }
         if let Some(requests) = self.list_ui(&event) {
             return requests;
         }
@@ -432,6 +373,9 @@ impl DockerPlugin {
                 };
                 let mut requests = self.stop_following();
                 self.list.hide();
+                if let Some(form) = &mut self.form {
+                    form.park();
+                }
                 self.tab = tab;
                 self.detail = None;
                 self.selected = None;
@@ -455,7 +399,9 @@ impl DockerPlugin {
                     "refresh" => {
                         self.error = None;
                         self.list.stop_round();
-                        self.refresh()
+                        let mut requests = self.refresh();
+                        requests.extend(self.refresh_detail());
+                        requests
                     }
                     "close" => {
                         let mut requests = self.stop_following();
@@ -463,12 +409,24 @@ impl DockerPlugin {
                         requests.extend(self.refresh());
                         requests
                     }
+                    "new" => self.new_form(),
+                    "form-ok" => self.submit_form(),
+                    "form-cancel" => {
+                        self.form = None;
+                        self.close_deploy();
+                        self.refresh()
+                    }
+                    "deploy-pull" => self.pull_missing(),
+                    "deploy-close" => {
+                        self.close_deploy();
+                        self.refresh()
+                    }
                     "remove-selected" => self.remove_selected(),
                     action if action.starts_with("compose-") => self.compose_action(action),
                     "cancel-remove" => {
                         self.confirm_remove = false;
                         if let Some(detail) = &mut self.detail {
-                            detail.confirm_remove = false;
+                            detail.confirm = None;
                         }
                         Vec::new()
                     }
@@ -484,10 +442,11 @@ impl DockerPlugin {
                 if id.starts_with("group:") {
                     self.open_container(row)
                 } else {
-                    if id == "projects" {
+                    // Les tableaux de la fiche ne se choisissent pas.
+                    if matches!(id.as_str(), "images" | "volumes" | "networks" | "projects") {
                         self.compose_log.clear();
+                        self.selected = Some(row);
                     }
-                    self.selected = Some(row);
                     Vec::new()
                 }
             }
@@ -500,15 +459,23 @@ impl DockerPlugin {
             return Vec::new();
         };
         if !(200..300).contains(&status) && status != 304 {
+            if purpose == "form-image" {
+                // Image supprimée depuis : le conteneur se recrée sans elle.
+                self.open_form(&Value::Null);
+                return Vec::new();
+            }
             self.error = Some(format!("HTTP {status} : {}", daemon_message(&body)));
             self.notice = None;
             self.confirm_remove = false;
             if let Some(detail) = &mut self.detail {
-                detail.confirm_remove = false;
+                detail.confirm = None;
             }
             return Vec::new();
         }
         let json: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        if let Some(requests) = self.detail_reply(purpose, &json) {
+            return requests;
+        }
         match purpose {
             "version" => {
                 self.version = Some(format!(
@@ -525,12 +492,18 @@ impl DockerPlugin {
                 match self.tab {
                     Tab::Containers => {
                         self.containers = containers(&json);
+                        let mut changed = false;
                         if let Some(detail) = &mut self.detail
                             && let Some(found) = self.containers.iter().find(|c| c.id == detail.id)
                         {
+                            changed = detail.known.as_ref().map(|k| &k.state) != Some(&found.state);
                             detail.known = Some(found.clone());
                         }
-                        return self.list_read();
+                        let mut requests = self.list_read();
+                        if changed {
+                            requests.extend(self.refresh_detail());
+                        }
+                        return requests;
                     }
                     Tab::Images => self.images = images(&json),
                     Tab::Volumes => self.volumes = volumes(&json),
@@ -539,16 +512,22 @@ impl DockerPlugin {
                 }
                 Vec::new()
             }
-            "stats" => {
-                if let Some(detail) = &mut self.detail {
-                    detail.stats = Some(stats_line(&json));
+            "form-networks" => {
+                if let Some(form) = &mut self.form {
+                    form.networks = self::networks(&json)
+                        .into_iter()
+                        .filter_map(|n| n.cells.into_iter().next())
+                        .filter(|name| !name.is_empty())
+                        .collect();
                 }
                 Vec::new()
             }
             "action" => {
                 self.error = None;
                 self.notice = Some(self.tr("Fait.", "Done.").into());
-                self.refresh()
+                let mut requests = self.refresh();
+                requests.extend(self.after_action());
+                requests
             }
             "remove" => {
                 self.error = None;
@@ -563,38 +542,8 @@ impl DockerPlugin {
         }
     }
 
-    fn on_data(&mut self, id: &str, data: &str) {
-        let Some(detail) = &mut self.detail else {
-            return;
-        };
-        if detail.following.as_deref() != Some(id) {
-            return;
-        }
-        let mut text = std::mem::take(&mut detail.partial);
-        text.push_str(data);
-        let mut lines: Vec<&str> = text.split('\n').collect();
-        detail.partial = lines.pop().unwrap_or_default().to_owned();
-        detail.logs.extend(
-            lines
-                .into_iter()
-                .map(|l| l.trim_end_matches('\r').to_owned()),
-        );
-        let extra = detail.logs.len().saturating_sub(MAX_LOG_LINES);
-        detail.logs.drain(..extra);
-    }
-
     fn on_end(&mut self, id: &str, error: Option<String>) {
-        if let Some(detail) = &mut self.detail
-            && detail.following.as_deref() == Some(id)
-        {
-            detail.following = None;
-            if !detail.partial.is_empty() {
-                let last = std::mem::take(&mut detail.partial);
-                detail.logs.push(last);
-            }
-            if let Some(error) = &error {
-                detail.logs.push(format!("[{error}]"));
-            }
+        if self.logs_ended(id, error.as_deref()) {
             return;
         }
         // Demande simple qui a échoué (connexion, socket refusé…).
@@ -602,6 +551,14 @@ impl DockerPlugin {
             && let Some(error) = error
         {
             self.error = Some(error);
+        }
+    }
+
+    fn respond(&self, requests: Vec<Request>) -> Response {
+        Response {
+            view: Some(self.view()),
+            requests,
+            ..Default::default()
         }
     }
 
@@ -686,129 +643,22 @@ impl DockerPlugin {
         column(page)
     }
 
-    /// La fiche remplace la liste (« Retour » pour revenir).
+    /// La fiche ou le formulaire remplace la liste (« Retour » pour revenir).
     fn containers_view(&self) -> Vec<View> {
-        match &self.detail {
-            Some(detail) => vec![self.detail_view(detail)],
-            None => self.list_view(),
-        }
-    }
-
-    fn detail_view(&self, detail: &Detail) -> View {
-        let container = self
-            .containers
+        let mut out: Vec<View> = self
+            .deploy
             .iter()
-            .find(|c| c.id == detail.id)
-            .or(detail.known.as_ref());
-        let name = container.map_or_else(|| short(&detail.id).to_owned(), |c| c.name.clone());
-        let running = container.is_some_and(|c| c.state == "running");
-        let (state, tone) = container.map_or(("?".into(), Tone::Neutral), |c| self.state_of(c));
-        let head = vec![
-            View::Action {
-                id: "close".into(),
-                icon: Icon::Back,
-                label: self.tr("Retour à la liste", "Back to the list").into(),
-                style: ButtonStyle::Secondary,
-                compact: true,
-                enabled: true,
-            },
-            text(name, TextStyle::Title),
-            View::Status { text: state, tone },
-            text(short(&detail.id), TextStyle::MonoCaption),
-        ];
-        let mut actions = Vec::new();
-        if running {
-            actions.push(button(
-                "shell",
-                self.tr("Shell", "Shell"),
-                ButtonStyle::Primary,
-            ));
-            actions.push(button(
-                "stop",
-                self.tr("Arrêter", "Stop"),
-                ButtonStyle::Secondary,
-            ));
-            actions.push(button(
-                "restart",
-                self.tr("Redémarrer", "Restart"),
-                ButtonStyle::Secondary,
-            ));
-            actions.push(button(
-                "stats",
-                self.tr("Statistiques", "Statistics"),
-                ButtonStyle::Secondary,
-            ));
-        } else {
-            actions.push(button(
-                "start",
-                self.tr("Démarrer", "Start"),
-                ButtonStyle::Primary,
-            ));
+            .map(|deploy| self.deploy_view(deploy))
+            .collect();
+        let running = self.deploy.as_ref().is_some_and(Deploy::is_running);
+        match (&self.form, &self.detail) {
+            // Un échec s'affiche seul : au-dessus du formulaire, il serait hors de l'écran.
+            (Some(_), _) if self.deploy.is_some() && !running => {}
+            (Some(form), _) if self.deploy.is_none() => out.push(form.view()),
+            (_, Some(detail)) => out.extend(self.detail_view(detail)),
+            _ => out.extend(self.list_view()),
         }
-        if detail.confirm_remove {
-            actions.push(button(
-                "remove",
-                self.tr("Confirmer la suppression", "Confirm removal"),
-                ButtonStyle::Danger,
-            ));
-            actions.push(button(
-                "cancel-remove",
-                self.tr("Annuler", "Cancel"),
-                ButtonStyle::Secondary,
-            ));
-        } else {
-            actions.push(button(
-                "remove",
-                self.tr("Supprimer", "Remove"),
-                ButtonStyle::Danger,
-            ));
-        }
-        let mut children = vec![row(head), row(actions)];
-        if detail.confirm_remove {
-            children.push(text(
-                if running {
-                    self.tr(
-                        "Le conteneur est en marche : arrêtez-le d'abord (Docker refuse de supprimer un conteneur en marche).",
-                        "The container is running: stop it first (Docker refuses to remove a running container).",
-                    )
-                } else {
-                    self.tr(
-                        "Le conteneur et ses données hors volumes seront supprimés.",
-                        "The container and its data outside volumes will be removed.",
-                    )
-                },
-                TextStyle::Warning,
-            ));
-        }
-        if let Some(stats) = &detail.stats {
-            children.push(text(stats.clone(), TextStyle::Mono));
-        }
-        let follow = if detail.following.is_some() {
-            button(
-                "logs-stop",
-                self.tr("Arrêter le suivi", "Stop following"),
-                ButtonStyle::Secondary,
-            )
-        } else {
-            button(
-                "logs",
-                self.tr("Suivre le journal", "Follow the log"),
-                ButtonStyle::Secondary,
-            )
-        };
-        children.push(row(vec![
-            muted(format!(
-                "{} ({} {})",
-                self.tr("Journal", "Log"),
-                detail.logs.len(),
-                self.tr("lignes", "lines")
-            )),
-            follow,
-        ]));
-        children.push(View::Log {
-            lines: detail.logs.clone(),
-        });
-        card(children)
+        out
     }
 
     fn compose_view(&self) -> Vec<View> {
@@ -1027,6 +877,9 @@ impl Plugin for DockerPlugin {
             }
             Event::Ui(ui) => self.on_ui(ui),
             Event::DockerReply { id, status, body } => {
+                if let Some(requests) = self.deploy_reply(&id, Ok((status, &body))) {
+                    return self.respond(requests);
+                }
                 match self.list_reply(&id, Ok((status, &body))) {
                     Some((requests, false)) => return quiet(requests),
                     Some((requests, true)) => requests,
@@ -1041,11 +894,17 @@ impl Plugin for DockerPlugin {
                 ..
             } => self.on_output(&id, status, &stdout, &stderr),
             Event::DockerData { id, data } => {
-                self.on_data(&id, &data);
+                if !self.on_data(&id, &data) {
+                    return quiet(Vec::new());
+                }
                 Vec::new()
             }
             Event::DockerEnd { id, error } => {
-                match self.list_reply(&id, Err(error.as_deref().unwrap_or("?"))) {
+                let reason = error.as_deref().unwrap_or("?");
+                if let Some(requests) = self.deploy_reply(&id, Err(reason)) {
+                    return self.respond(requests);
+                }
+                match self.list_reply(&id, Err(reason)) {
                     Some((requests, false)) => return quiet(requests),
                     Some((requests, true)) => requests,
                     None => {
@@ -1054,6 +913,7 @@ impl Plugin for DockerPlugin {
                     }
                 }
             }
+            Event::Timer { id } if id == deploy::TIMER => self.check_deploy(),
             Event::Timer { id } => self.on_timer(&id),
             Event::Refused { request, reason } => {
                 self.error = Some(format!("{request}: {reason}"));
@@ -1061,15 +921,39 @@ impl Plugin for DockerPlugin {
             }
             _ => Vec::new(),
         };
-        Response {
-            view: Some(self.view()),
-            requests,
-            ..Default::default()
-        }
+        self.respond(requests)
     }
 }
 
 sshrust_plugin_sdk::plugin!(DockerPlugin);
+
+fn action(
+    id: impl Into<String>,
+    icon: Icon,
+    label: &str,
+    style: ButtonStyle,
+    compact: bool,
+) -> View {
+    View::Action {
+        id: id.into(),
+        icon,
+        label: label.into(),
+        style,
+        compact,
+        enabled: true,
+    }
+}
+
+fn caption(content: impl Into<String>) -> View {
+    text(content, TextStyle::Caption)
+}
+
+fn status(text: impl Into<String>, tone: Tone) -> View {
+    View::Status {
+        text: text.into(),
+        tone,
+    }
+}
 
 /// Réponse qui laisse la page telle quelle.
 fn quiet(requests: Vec<Request>) -> Response {
@@ -1312,44 +1196,6 @@ pub fn size(bytes: u64) -> String {
     } else {
         format!("{value:.1} {}", UNITS[unit])
     }
-}
-
-/// Résumé de `GET /containers/{id}/stats?stream=false`, calculé comme `docker stats`.
-pub fn stats_line(json: &Value) -> String {
-    let total = |s: &Value| s["cpu_usage"]["total_usage"].as_f64().unwrap_or(0.0);
-    let system = |s: &Value| s["system_cpu_usage"].as_f64().unwrap_or(0.0);
-    let cpu = &json["cpu_stats"];
-    let pre = &json["precpu_stats"];
-    let cpus = cpu["online_cpus"]
-        .as_f64()
-        .filter(|n| *n > 0.0)
-        .unwrap_or(1.0);
-    let delta_cpu = total(cpu) - total(pre);
-    let delta_system = system(cpu) - system(pre);
-    let cpu_percent = if delta_cpu > 0.0 && delta_system > 0.0 {
-        delta_cpu / delta_system * cpus * 100.0
-    } else {
-        0.0
-    };
-    let memory = &json["memory_stats"];
-    // Comme `docker stats` : le cache de fichiers inactif n'est pas compté.
-    let cache = memory["stats"]["inactive_file"].as_u64().unwrap_or(0);
-    let used = memory["usage"].as_u64().unwrap_or(0).saturating_sub(cache);
-    let limit = memory["limit"].as_u64().unwrap_or(0);
-    let (mut rx, mut tx) = (0u64, 0u64);
-    if let Some(networks) = json["networks"].as_object() {
-        for network in networks.values() {
-            rx += network["rx_bytes"].as_u64().unwrap_or(0);
-            tx += network["tx_bytes"].as_u64().unwrap_or(0);
-        }
-    }
-    format!(
-        "CPU {cpu_percent:.1} %  ·  RAM {} / {}  ·  NET ↓ {} ↑ {}",
-        size(used),
-        size(limit),
-        size(rx),
-        size(tx)
-    )
 }
 
 #[cfg(test)]
@@ -1649,7 +1495,7 @@ mod tests {
     }
 
     #[test]
-    fn images_volumes_networks_and_stats_are_read() {
+    fn images_volumes_and_networks_are_read() {
         let images = images(&serde_json::json!([
             {"Id":"sha256:0123456789abcdef","RepoTags":["nginx:1.27"],"Size":192_000_000u64},
             {"Id":"sha256:fedcba9876543210","RepoTags":["<none>:<none>"],"Size":512}
@@ -1668,16 +1514,6 @@ mod tests {
             &serde_json::json!([{"Id":"abc123","Name":"bridge","Driver":"bridge","Scope":"local"}]),
         );
         assert_eq!(networks[0].cells, vec!["bridge", "bridge", "local"]);
-        let stats = stats_line(&serde_json::json!({
-            "cpu_stats":{"cpu_usage":{"total_usage":2_000_000u64},"system_cpu_usage":110_000_000u64,"online_cpus":4},
-            "precpu_stats":{"cpu_usage":{"total_usage":1_000_000u64},"system_cpu_usage":100_000_000u64},
-            "memory_stats":{"usage":60_000_000u64,"limit":1_000_000_000u64,"stats":{"inactive_file":10_000_000u64}},
-            "networks":{"eth0":{"rx_bytes":1500,"tx_bytes":800}}
-        }));
-        assert_eq!(
-            stats,
-            "CPU 40.0 %  ·  RAM 50.0 MB / 1.0 GB  ·  NET ↓ 1.5 kB ↑ 800 B"
-        );
     }
 
     #[test]
