@@ -6,7 +6,7 @@ Plugin officiel de SSHRUST : gérer le moteur Docker d’un serveur **par sa con
 Rien n’est installé sur le serveur ; SSHRUST joint `/var/run/docker.sock` par SSH
 (`direct-streamlocal`) et le plugin ne voit jamais un secret.
 
-- Conteneurs : en marche ou tous, démarrer, arrêter, redémarrer, statistiques, supprimer (deux clics), journal en direct.
+- Conteneurs : groupés par projet compose, recherche, filtres, processeur et mémoire en direct, actions sur une ligne ou sur plusieurs conteneurs à la fois, statistiques, journal en direct.
 - Images, volumes, réseaux : liste, suppression (deux clics).
 - Projets compose : liste, `up -d`, redémarrage, mise à jour des images, `down` (deux clics), avec la sortie de la commande.
 - « Shell » dans un conteneur en marche : SSHRUST vous demande confirmation, puis ouvre un onglet terminal avec `docker exec -it`.
@@ -19,4 +19,5 @@ Permissions : `docker` (donnée hôte par hôte ; l’accès à Docker est un ac
 Compilation : `cargo build --release --target wasm32-unknown-unknown`.
 Tests : `cargo test`.
 
-Développé dans le dépôt SSHRUST (`plugins/docker`), publié ici. Un tag `vX.Y.Z` compile, signe (clé « plugins » de SSHRUST) et publie une release.
+Développé ici, à part du dépôt SSHRUST : le travail va dans la branche `dev`, `main` contient ce qui est publié.
+La version 0.3.0 demande un SSHRUST avec l’API de plugins 0.5 (après la v0.4.1). Un tag `vX.Y.Z` compile, signe (clé « plugins » de SSHRUST) et publie une release.

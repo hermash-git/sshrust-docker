@@ -6,7 +6,7 @@ Official SSHRUST plugin: manage the Docker engine of a server **through its SSH 
 Nothing is installed on the server; SSHRUST reaches `/var/run/docker.sock` over SSH
 (`direct-streamlocal`) and the plugin never sees a secret.
 
-- Containers: running or all, start, stop, restart, statistics, delete (two clicks), live log.
+- Containers: grouped by compose project, search, filters, live CPU and memory, actions on a row or on several containers at once, statistics, live log.
 - Images, volumes, networks: list, delete (two clicks).
 - Compose projects: list, `up -d`, restart, pull, `down` (two clicks), with the command output.
 - "Shell" in a running container: SSHRUST asks you, then opens a terminal tab with `docker exec -it`.
@@ -19,4 +19,5 @@ Permissions: `docker` (given host by host; Docker access is root access on that 
 Build: `cargo build --release --target wasm32-unknown-unknown`.
 Tests: `cargo test`.
 
-Developed in the SSHRUST repository (`plugins/docker`), published here. A tag `vX.Y.Z` builds, signs (SSHRUST plugins key) and publishes a release.
+Developed here, apart from the SSHRUST repository: work goes to the `dev` branch, `main` holds what is published.
+Version 0.3.0 needs a SSHRUST with plugin API 0.5 (later than v0.4.1). A tag `vX.Y.Z` builds, signs (SSHRUST plugins key) and publishes a release.
