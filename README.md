@@ -9,7 +9,10 @@ Nothing is installed on the server; SSHRUST reaches `/var/run/docker.sock` over 
 - Containers: grouped by compose project, search, filters, live CPU and memory, actions on a row or on several containers at once.
 - Container card: live log (search, alerts only, pause, times), CPU, memory, network and disk, variables (masked until you ask), mounts, networks, processes; rename, change limits, pause, kill, delete.
 - New container, or edit and recreate one: image, command, ports, volumes, variables, limits. The new container is prepared first; if it is refused or stops at once, the old one is put back.
-- Images, volumes, networks: list, delete (two clicks).
+- Images: who uses them, size, updates available (compared with the registry when you ask), download with progress and cancel, history, tags.
+- Volumes: size, who uses them, create, browse in read-only (through a small temporary container, removed when you close).
+- Networks: subnet, connected containers and their address, create.
+- Clean up images, build cache, volumes and networks: the estimated size before, the exact names to confirm, the space freed after.
 - Stacks (compose projects): start, restart, pull, `down` (confirmed), containers of the stack, options and live output of a deployment, commands already run from SSHRUST and creation date of each container.
 - Compose files and `.env` edited in place, also for a stack made by a tool in a container (Dockhand, Portainer…) as long as its files are on the same server: line numbers, colours, undo; undefined networks and volumes, sensitive ports open to everyone, missing variables… found while typing, with a correction when it is safe; Docker checks the file before it is saved and deployed. `.env` values hidden until you ask. A file changed on the server is never overwritten without showing you the differences.
 - "Shell" in a running container: SSHRUST asks you, then opens a terminal tab with `docker exec -it`.

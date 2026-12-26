@@ -329,7 +329,7 @@ impl Info {
 }
 
 /// « 2026-12-25T14:32:08.123Z » → « 2026-12-25 14:32:08 UTC » ; vide si jamais arrivé.
-fn date(value: &Value) -> String {
+pub(crate) fn date(value: &Value) -> String {
     let text = value.as_str().unwrap_or_default();
     if text.starts_with("0001-") {
         return String::new();
@@ -517,6 +517,7 @@ impl DockerPlugin {
         Some(Request::DockerStream {
             id: stream,
             host,
+            post: false,
             path: format!(
                 "/containers/{}/logs?follow=1&stdout={out}&stderr={err}&tail={}&timestamps={}",
                 detail.id,
@@ -1204,7 +1205,7 @@ impl DockerPlugin {
         ])
     }
 
-    fn pairs(&self, id: &str, rows: Vec<(String, View)>) -> View {
+    pub(crate) fn pairs(&self, id: &str, rows: Vec<(String, View)>) -> View {
         View::Grid {
             id: id.into(),
             columns: vec![
@@ -1232,7 +1233,7 @@ impl DockerPlugin {
     }
 
     /// Un tableau coupé le dit.
-    fn cut(&self, grid: View, total: usize) -> View {
+    pub(crate) fn cut(&self, grid: View, total: usize) -> View {
         if total <= MAX_ROWS {
             return grid;
         }

@@ -49,6 +49,19 @@ fn civil(days: i64) -> (i64, i64, i64) {
     (year, month, day)
 }
 
+/// Jour d'une date en secondes depuis 1970 (UTC), vide si inconnue.
+pub fn day(time: i64, english: bool) -> String {
+    if time <= 0 {
+        return String::new();
+    }
+    let (year, month, day) = civil(time.div_euclid(86_400));
+    if english {
+        format!("{year}-{month:02}-{day:02}")
+    } else {
+        format!("{day:02}/{month:02}/{year}")
+    }
+}
+
 impl Clock {
     /// `SystemTime` de `/info` : `2026-12-26T05:00:12.5+01:00` ou `…Z`.
     pub fn parse(text: &str) -> Option<Self> {

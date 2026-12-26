@@ -5,23 +5,29 @@
 //! (méthode, chemin, corps) que SSHRUST vérifie puis fait passer par SA connexion SSH. Tout ce
 //! qui vient du serveur (noms, identifiants) est revérifié avant d'entrer dans un chemin.
 
+mod browse;
 mod containers;
 mod deploy;
 mod detail;
 mod form;
 mod history;
+mod images;
 mod lint;
+mod networks;
+mod pull;
+mod resources;
 mod stacks;
+mod volumes;
 
 use std::collections::BTreeMap;
 
 use serde_json::Value;
 use sshrust_plugin_sdk::Plugin;
 use sshrust_plugin_sdk::api::{
-    ButtonStyle, ComposeAction, Event, Icon, Permission, Request, Response, TabItem, TableRow,
-    TextStyle, Tone, UiEvent, View,
+    ButtonStyle, ComposeAction, Event, Icon, Permission, Request, Response, TabItem, TextStyle,
+    Tone, UiEvent, View,
 };
-use sshrust_plugin_sdk::view::{button, card, column, muted, row, table, text};
+use sshrust_plugin_sdk::view::{column, muted, row, text};
 
 use deploy::Deploy;
 use detail::Detail;
@@ -70,6 +76,13 @@ pub struct Container {
     pub project: String,
     /// Création (secondes depuis 1970), 0 si inconnue.
     pub created: i64,
+    /// Image avec laquelle il a été créé (`sha256:…`).
+    pub image_id: String,
+    /// Volumes montés, puis réseaux avec son adresse.
+    pub volumes: Vec<String>,
+    pub networks: Vec<(String, String)>,
+    /// Conteneur temporaire de « Parcourir ».
+    pub helper: bool,
 }
 
 /// Projet listé par `docker compose ls --all --format json`.
@@ -94,15 +107,24 @@ pub struct DockerPlugin {
     containers: Vec<Container>,
     /// Recherche, filtres, cases, relevés et actions de la liste des conteneurs.
     list: containers::List,
-    images: Vec<TableRow>,
-    volumes: Vec<TableRow>,
-    networks: Vec<TableRow>,
+    images: Vec<images::Image>,
+    volumes: Vec<volumes::Volume>,
+    networks: Vec<networks::Network>,
+    /// Recherche, panneau et confirmation de l'onglet Images, Volumes ou Réseaux.
+    res: resources::Resources,
+    tasks: resources::Tasks,
+    /// Tailles calculées par Docker, quand elles sont arrivées.
+    volume_sizes: BTreeMap<String, u64>,
+    build_cache: Option<u64>,
+    image_card: images::ImageCard,
+    updates: images::Updates,
+    pulls: pull::Pulls,
+    /// Volume parcouru, et conteneurs temporaires à supprimer dès que leur nom est connu.
+    browse: Option<browse::Browse>,
+    browse_orphans: BTreeMap<String, u64>,
     projects: Vec<Project>,
     /// Stack ouverte (fichiers, vérification, déploiement).
     stacks: stacks::Stacks,
-    /// Ligne choisie dans les tableaux images, volumes, réseaux (suppression confirmée).
-    selected: Option<String>,
-    confirm_remove: bool,
     detail: Option<Detail>,
     /// « Nouveau conteneur » ou « Modifier et recréer » ouvert.
     form: Option<Form>,
@@ -210,9 +232,13 @@ impl DockerPlugin {
     fn refresh(&mut self) -> Vec<Request> {
         let path = match self.tab {
             Tab::Containers => "/containers/json?all=1".into(),
-            Tab::Images => "/images/json".into(),
-            Tab::Volumes => "/volumes".into(),
-            Tab::Networks => "/networks".into(),
+            Tab::Images | Tab::Volumes | Tab::Networks => {
+                let mut requests = self.refresh_resources();
+                if self.version.is_none() {
+                    requests.extend(self.call("version", "GET", "/version".into()));
+                }
+                return requests;
+            }
             Tab::Compose => {
                 let mut requests: Vec<Request> = self.list_projects().into_iter().collect();
                 requests.extend(self.refresh_stack());
@@ -232,6 +258,7 @@ impl DockerPlugin {
     /// Choix d'un hôte : tout ce qui concernait le précédent est oublié.
     fn choose_host(&mut self, host: Option<u64>) -> Vec<Request> {
         let mut requests = self.stop_following();
+        requests.extend(self.close_browse());
         self.host = host;
         self.version = None;
         self.containers.clear();
@@ -239,12 +266,15 @@ impl DockerPlugin {
         self.images.clear();
         self.volumes.clear();
         self.networks.clear();
+        self.res = resources::Resources::default();
+        self.tasks = resources::Tasks::default();
+        self.volume_sizes.clear();
+        self.build_cache = None;
+        self.updates = images::Updates::default();
         self.projects.clear();
         self.stacks = stacks::Stacks::default();
         self.detail = None;
         self.form = None;
-        self.selected = None;
-        self.confirm_remove = false;
         self.waiting.clear();
         self.error = None;
         self.notice = None;
@@ -285,25 +315,6 @@ impl DockerPlugin {
         true
     }
 
-    /// Suppression d'une image, d'un volume ou d'un réseau (deux clics).
-    fn remove_selected(&mut self) -> Vec<Request> {
-        let Some(name) = self.selected.clone() else {
-            return Vec::new();
-        };
-        if !self.confirm_remove {
-            self.confirm_remove = true;
-            return Vec::new();
-        }
-        self.confirm_remove = false;
-        let path = match self.tab {
-            Tab::Images => format!("/images/{name}"),
-            Tab::Volumes => format!("/volumes/{name}"),
-            Tab::Networks => format!("/networks/{name}"),
-            Tab::Containers | Tab::Compose => return Vec::new(),
-        };
-        self.call("remove", "DELETE", path).into_iter().collect()
-    }
-
     fn on_ui(&mut self, event: UiEvent) -> Vec<Request> {
         if self.tab == Tab::Containers {
             if self.form_ui(&event) {
@@ -316,6 +327,9 @@ impl DockerPlugin {
         if let Some(requests) = self.stack_ui(&event) {
             return requests;
         }
+        if let Some(requests) = self.resource_ui(&event) {
+            return requests;
+        }
         if let Some(requests) = self.list_ui(&event) {
             return requests;
         }
@@ -325,14 +339,14 @@ impl DockerPlugin {
                     return Vec::new();
                 };
                 let mut requests = self.stop_following();
+                requests.extend(self.close_browse());
+                self.res = resources::Resources::default();
                 self.list.hide();
                 if let Some(form) = &mut self.form {
                     form.park();
                 }
                 self.tab = tab;
                 self.detail = None;
-                self.selected = None;
-                self.confirm_remove = false;
                 self.notice = None;
                 self.error = None;
                 requests.extend(self.refresh());
@@ -370,13 +384,12 @@ impl DockerPlugin {
                         self.refresh()
                     }
                     "deploy-pull" => self.pull_missing(),
+                    "deploy-pull-cancel" => self.cancel_deploy_pull(),
                     "deploy-close" => {
                         self.close_deploy();
                         self.refresh()
                     }
-                    "remove-selected" => self.remove_selected(),
                     "cancel-remove" => {
-                        self.confirm_remove = false;
                         if let Some(detail) = &mut self.detail {
                             detail.confirm = None;
                         }
@@ -390,14 +403,10 @@ impl DockerPlugin {
                 if !is_safe_name(&row) {
                     return Vec::new();
                 }
-                self.confirm_remove = false;
+                // Les tableaux de la fiche ne se choisissent pas.
                 if id.starts_with("group:") {
                     self.open_container(row)
                 } else {
-                    // Les tableaux de la fiche ne se choisissent pas.
-                    if matches!(id.as_str(), "images" | "volumes" | "networks") {
-                        self.selected = Some(row);
-                    }
                     Vec::new()
                 }
             }
@@ -411,7 +420,7 @@ impl DockerPlugin {
         };
         if !(200..300).contains(&status) && status != 304 {
             // L'heure du serveur ne sert qu'à l'affichage des dates.
-            if purpose == "info" {
+            if purpose == "info" || self.resource_failed(purpose) {
                 return Vec::new();
             }
             if purpose == "form-image" {
@@ -421,7 +430,6 @@ impl DockerPlugin {
             }
             self.error = Some(format!("HTTP {status} : {}", daemon_message(&body)));
             self.notice = None;
-            self.confirm_remove = false;
             if let Some(detail) = &mut self.detail {
                 detail.confirm = None;
             }
@@ -429,6 +437,9 @@ impl DockerPlugin {
         }
         let json: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
         if let Some(requests) = self.detail_reply(purpose, &json) {
+            return requests;
+        }
+        if let Some(requests) = self.resource_reply(purpose, &json) {
             return requests;
         }
         match purpose {
@@ -460,9 +471,9 @@ impl DockerPlugin {
                         }
                         return requests;
                     }
-                    Tab::Images => self.images = images(&json),
-                    Tab::Volumes => self.volumes = volumes(&json),
-                    Tab::Networks => self.networks = networks(&json),
+                    Tab::Images => self.images = images::images(&json),
+                    Tab::Volumes => self.volumes = volumes::volumes(&json),
+                    Tab::Networks => self.networks = networks::networks(&json),
                     Tab::Compose => {}
                 }
                 Vec::new()
@@ -474,9 +485,9 @@ impl DockerPlugin {
             "info" => self.clock_read(&json).into_iter().collect(),
             "form-networks" => {
                 if let Some(form) = &mut self.form {
-                    form.networks = self::networks(&json)
+                    form.networks = networks::networks(&json)
                         .into_iter()
-                        .filter_map(|n| n.cells.into_iter().next())
+                        .map(|n| n.name)
                         .filter(|name| !name.is_empty())
                         .collect();
                 }
@@ -494,7 +505,6 @@ impl DockerPlugin {
                 let mut requests = self.stop_following();
                 self.notice = Some(self.tr("Supprimé.", "Removed.").into());
                 self.detail = None;
-                self.selected = None;
                 requests.extend(self.refresh());
                 requests
             }
@@ -502,12 +512,20 @@ impl DockerPlugin {
         }
     }
 
+    /// Réponse à une demande suivie par les onglets Images, Volumes ou Réseaux.
+    fn tab_reply(&mut self, id: &str, reply: Result<(u16, &str), &str>) -> Option<Vec<Request>> {
+        self.task_reply(id, reply)
+            .or_else(|| self.update_reply(id, reply))
+            .or_else(|| self.browse_reply(id, reply))
+    }
+
     fn on_end(&mut self, id: &str, error: Option<String>) {
         if self.logs_ended(id, error.as_deref()) {
             return;
         }
         // Demande simple qui a échoué (connexion, socket refusé…).
-        if self.purpose_of(id).is_some()
+        if let Some(purpose) = self.purpose_of(id)
+            && !self.resource_failed(purpose)
             && let Some(error) = error
         {
             self.error = Some(error);
@@ -598,7 +616,7 @@ impl DockerPlugin {
         match self.tab {
             Tab::Containers => page.extend(self.containers_view()),
             Tab::Compose => page.extend(self.stacks_view()),
-            tab => page.extend(self.other_view(tab)),
+            _ => page.extend(self.resources_view()),
         }
         column(page)
     }
@@ -617,72 +635,6 @@ impl DockerPlugin {
             (Some(form), _) if self.deploy.is_none() => out.push(form.view()),
             (_, Some(detail)) => out.extend(self.detail_view(detail)),
             _ => out.extend(self.list_view()),
-        }
-        out
-    }
-
-    fn other_view(&self, tab: Tab) -> Vec<View> {
-        let (rows, columns, id) = match tab {
-            Tab::Images => (
-                &self.images,
-                vec![
-                    self.tr("Dépôt:étiquette", "Repository:tag"),
-                    "ID",
-                    self.tr("Taille", "Size"),
-                ],
-                "images",
-            ),
-            Tab::Volumes => (
-                &self.volumes,
-                vec![
-                    self.tr("Nom", "Name"),
-                    "Driver",
-                    self.tr("Emplacement", "Mount point"),
-                ],
-                "volumes",
-            ),
-            _ => (
-                &self.networks,
-                vec![self.tr("Nom", "Name"), "Driver", self.tr("Portée", "Scope")],
-                "networks",
-            ),
-        };
-        let mut out = Vec::new();
-        if rows.is_empty() {
-            out.push(muted(if self.waiting.contains_key("list") {
-                self.tr("Chargement…", "Loading…")
-            } else {
-                self.tr("Rien ici.", "Nothing here.")
-            }));
-            return out;
-        }
-        out.push(table(id, &columns, rows.clone()));
-        if let Some(selected) = &self.selected {
-            let label = rows
-                .iter()
-                .find(|r| &r.id == selected)
-                .and_then(|r| r.cells.first().cloned())
-                .unwrap_or_else(|| short(selected).to_owned());
-            let mut actions = vec![text(label, TextStyle::Body)];
-            if self.confirm_remove {
-                actions.push(button(
-                    "remove-selected",
-                    self.tr("Confirmer la suppression", "Confirm removal"),
-                    ButtonStyle::Danger,
-                ));
-                actions.push(button(
-                    "cancel-remove",
-                    self.tr("Annuler", "Cancel"),
-                    ButtonStyle::Secondary,
-                ));
-            } else {
-                actions.push(button(
-                    "remove-selected",
-                    self.tr("Supprimer", "Remove"),
-                    ButtonStyle::Danger,
-                ));
-            }
-            out.push(card(vec![row(actions)]));
         }
         out
     }
@@ -746,6 +698,9 @@ impl Plugin for DockerPlugin {
                 if let Some(requests) = self.deploy_reply(&id, Ok((status, &body))) {
                     return self.respond(requests);
                 }
+                if let Some(requests) = self.tab_reply(&id, Ok((status, &body))) {
+                    return self.respond(requests);
+                }
                 match self.list_reply(&id, Ok((status, &body))) {
                     Some((requests, false)) => return quiet(requests),
                     Some((requests, true)) => requests,
@@ -780,6 +735,11 @@ impl Plugin for DockerPlugin {
             Event::StackSaved { id, version, .. } => self.stack_saved(&id, version),
             Event::StackConflict { id, .. } => self.stack_conflict(&id),
             Event::DockerData { id, data } => {
+                match self.pull_data(&id, &data) {
+                    Some(true) => return self.respond(Vec::new()),
+                    Some(false) => return quiet(Vec::new()),
+                    None => {}
+                }
                 match self.stack_data(&id, &data) {
                     Some(true) => return self.respond(Vec::new()),
                     Some(false) => return quiet(Vec::new()),
@@ -791,8 +751,18 @@ impl Plugin for DockerPlugin {
                 Vec::new()
             }
             Event::DockerEnd { id, error } => {
+                let pulled = self
+                    .pull_ended(&id, error.as_deref())
+                    .or_else(|| self.deploy_pull_ended(&id, error.as_deref()))
+                    .or_else(|| self.browse_pull_ended(&id, error.as_deref()));
+                if let Some(requests) = pulled {
+                    return self.respond(requests);
+                }
                 let reason = error.as_deref().unwrap_or("?");
                 if let Some(requests) = self.deploy_reply(&id, Err(reason)) {
+                    return self.respond(requests);
+                }
+                if let Some(requests) = self.tab_reply(&id, Err(reason)) {
                     return self.respond(requests);
                 }
                 if self.stack_ended(&id, reason) {
@@ -982,83 +952,24 @@ pub fn containers(json: &Value) -> Vec<Container> {
                     .unwrap_or_default()
                     .to_owned(),
                 created: c["Created"].as_i64().unwrap_or(0),
-            })
-        })
-        .collect()
-}
-
-pub fn images(json: &Value) -> Vec<TableRow> {
-    let Some(list) = json.as_array() else {
-        return Vec::new();
-    };
-    list.iter()
-        .filter_map(|i| {
-            let id = i["Id"].as_str()?;
-            if !is_safe_name(id) {
-                return None;
-            }
-            let tags = i["RepoTags"]
-                .as_array()
-                .map(|t| {
-                    t.iter()
-                        .filter_map(Value::as_str)
-                        .filter(|t| *t != "<none>:<none>")
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .filter(|t| !t.is_empty())
-                .unwrap_or_else(|| "<none>".into());
-            Some(TableRow {
-                id: id.to_owned(),
-                cells: vec![
-                    tags,
-                    short(id).to_owned(),
-                    size(i["Size"].as_u64().unwrap_or(0)),
-                ],
-            })
-        })
-        .collect()
-}
-
-pub fn volumes(json: &Value) -> Vec<TableRow> {
-    let Some(list) = json["Volumes"].as_array() else {
-        return Vec::new();
-    };
-    list.iter()
-        .filter_map(|v| {
-            let name = v["Name"].as_str()?;
-            if !is_safe_name(name) {
-                return None;
-            }
-            Some(TableRow {
-                id: name.to_owned(),
-                cells: vec![
-                    name.to_owned(),
-                    v["Driver"].as_str().unwrap_or_default().to_owned(),
-                    v["Mountpoint"].as_str().unwrap_or_default().to_owned(),
-                ],
-            })
-        })
-        .collect()
-}
-
-pub fn networks(json: &Value) -> Vec<TableRow> {
-    let Some(list) = json.as_array() else {
-        return Vec::new();
-    };
-    list.iter()
-        .filter_map(|n| {
-            let id = n["Id"].as_str()?;
-            if !is_safe_name(id) {
-                return None;
-            }
-            Some(TableRow {
-                id: id.to_owned(),
-                cells: vec![
-                    n["Name"].as_str().unwrap_or_default().to_owned(),
-                    n["Driver"].as_str().unwrap_or_default().to_owned(),
-                    n["Scope"].as_str().unwrap_or_default().to_owned(),
-                ],
+                image_id: c["ImageID"].as_str().unwrap_or_default().to_owned(),
+                volumes: c["Mounts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|m| m["Type"] == "volume")
+                    .filter_map(|m| m["Name"].as_str().map(str::to_owned))
+                    .collect(),
+                networks: c["NetworkSettings"]["Networks"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(name, end)| {
+                        let ip = end["IPAddress"].as_str().unwrap_or_default();
+                        (name.clone(), ip.to_owned())
+                    })
+                    .collect(),
+                helper: c["Labels"].get(browse::LABEL).is_some(),
             })
         })
         .collect()
@@ -1374,28 +1285,6 @@ mod tests {
             error: Some("the server refused to open the Docker socket".into()),
         });
         assert!(shown(&failed).contains("refused to open the Docker socket"));
-    }
-
-    #[test]
-    fn images_volumes_and_networks_are_read() {
-        let images = images(&serde_json::json!([
-            {"Id":"sha256:0123456789abcdef","RepoTags":["nginx:1.27"],"Size":192_000_000u64},
-            {"Id":"sha256:fedcba9876543210","RepoTags":["<none>:<none>"],"Size":512}
-        ]));
-        assert_eq!(
-            images[0].cells,
-            vec!["nginx:1.27", "0123456789ab", "192.0 MB"]
-        );
-        assert_eq!(images[1].cells[0], "<none>");
-        let volumes = volumes(&serde_json::json!({"Volumes":[
-            {"Name":"pgdata","Driver":"local","Mountpoint":"/var/lib/docker/volumes/pgdata/_data"},
-            {"Name":"a/../b","Driver":"local","Mountpoint":""}
-        ]}));
-        assert_eq!(volumes.len(), 1);
-        let networks = networks(
-            &serde_json::json!([{"Id":"abc123","Name":"bridge","Driver":"bridge","Scope":"local"}]),
-        );
-        assert_eq!(networks[0].cells, vec!["bridge", "bridge", "local"]);
     }
 
     #[test]

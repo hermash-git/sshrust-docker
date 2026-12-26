@@ -9,7 +9,10 @@ Rien n’est installé sur le serveur ; SSHRUST joint `/var/run/docker.sock` par
 - Conteneurs : groupés par projet compose, recherche, filtres, processeur et mémoire en direct, actions sur une ligne ou sur plusieurs conteneurs à la fois.
 - Fiche d’un conteneur : journal en direct (recherche, alertes seules, pause, heures), processeur, mémoire, réseau et disque, variables (masquées tant que vous ne les demandez pas), montages, réseaux, processus ; renommer, changer les limites, mettre en pause, tuer, supprimer.
 - Nouveau conteneur, ou modifier et recréer : image, commande, ports, volumes, variables, limites. Le nouveau est préparé d’abord ; s’il est refusé ou s’arrête aussitôt, l’ancien est remis en place.
-- Images, volumes, réseaux : liste, suppression (deux clics).
+- Images : qui les utilise, taille, mises à jour disponibles (comparées avec le registre à votre demande), téléchargement avec avancement et annulation, historique, étiquettes.
+- Volumes : taille, qui les utilise, création, parcours en lecture seule (par un petit conteneur temporaire, supprimé à la fermeture).
+- Réseaux : sous-réseau, conteneurs reliés et leur adresse, création.
+- Nettoyage des images, du cache de construction, des volumes et des réseaux : taille estimée avant, noms exacts à confirmer, place libérée après.
 - Stacks (projets compose) : démarrer, redémarrer, télécharger les images, `down` (confirmé), conteneurs de la stack, options et sortie en direct d’un déploiement, commandes déjà lancées depuis SSHRUST et date de création de chaque conteneur.
 - Fichiers compose et `.env` modifiés sur place, aussi pour une stack créée par un outil en conteneur (Dockhand, Portainer…) si ses fichiers sont sur le même serveur : numéros de ligne, couleurs, annulation ; réseaux et volumes non définis, ports sensibles ouverts à tous, variables manquantes… trouvés pendant la frappe, avec une correction quand elle est sûre ; Docker vérifie le fichier avant qu’il soit enregistré et déployé. Valeurs du `.env` masquées jusqu’à votre demande. Un fichier changé sur le serveur n’est jamais écrasé sans vous montrer les différences.
 - « Shell » dans un conteneur en marche : SSHRUST vous demande confirmation, puis ouvre un onglet terminal avec `docker exec -it`.

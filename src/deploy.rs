@@ -10,6 +10,7 @@ use sshrust_plugin_sdk::api::{ButtonStyle, Icon, Request, TextStyle, Tone, View}
 use sshrust_plugin_sdk::view::{row, text};
 
 use crate::form::{Form, Plan, with_tag};
+use crate::pull::Pull;
 use crate::{DockerPlugin, Tab, action, caption, daemon_message, is_safe_name, short};
 
 pub const TIMER: &str = "deploy";
@@ -50,6 +51,8 @@ pub struct Deploy {
     step: Step,
     /// Demande dont la réponse est attendue.
     waiting: String,
+    /// Téléchargement de l'image manquante.
+    pull: Option<Pull>,
     new_id: String,
     connected: usize,
     /// Ce qui a été fait à l'ancien.
@@ -150,6 +153,7 @@ impl DockerPlugin {
             plan,
             step: Step::Create,
             waiting: String::new(),
+            pull: None,
             new_id: String::new(),
             connected: 0,
             stopped: false,
@@ -170,6 +174,42 @@ impl DockerPlugin {
                 self.send(Step::Pull)
             }
             _ => Vec::new(),
+        }
+    }
+
+    pub(crate) fn deploy_pull(&mut self, id: &str, data: &str) -> bool {
+        let pull = self.deploy.as_mut().and_then(|d| d.pull.as_mut());
+        match pull.filter(|p| p.id == id) {
+            Some(pull) => {
+                pull.feed(data);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) fn cancel_deploy_pull(&mut self) -> Vec<Request> {
+        let pull = self.deploy.as_mut().and_then(|d| d.pull.as_mut());
+        pull.map(Pull::cancel).into_iter().collect()
+    }
+
+    /// Fin du téléchargement ; `None` = pas pour lui.
+    pub(crate) fn deploy_pull_ended(
+        &mut self,
+        id: &str,
+        error: Option<&str>,
+    ) -> Option<Vec<Request>> {
+        let english = self.english;
+        let deploy = self.deploy.as_mut()?;
+        deploy.pull.as_ref().filter(|p| p.id == id)?;
+        let result = deploy.pull.take()?.end(error, english);
+        match result {
+            Ok(()) => Some(self.go_on(Step::Pull)),
+            Err(reason) => {
+                deploy.failure = Some(reason);
+                deploy.end = Some(End::NoImage);
+                Some(Vec::new())
+            }
         }
     }
 
@@ -196,14 +236,16 @@ impl DockerPlugin {
                 seconds: SETTLE,
             }];
         }
+        if step == Step::Pull {
+            let pull = Pull::new(&deploy.plan.image, deploy.host, id);
+            let request = pull.request();
+            deploy.pull = Some(pull);
+            return vec![request];
+        }
         let new = &deploy.new_id;
         let old = deploy.plan.old.as_ref().map_or("", |o| o.id.as_str());
         let mut body = None;
         let (method, path) = match step {
-            Step::Pull => (
-                "POST",
-                format!("/images/create?fromImage={}", with_tag(&deploy.plan.image)),
-            ),
             Step::Create => {
                 body = Some(deploy.plan.body.to_string());
                 let name = match &deploy.plan.old {
@@ -229,7 +271,7 @@ impl DockerPlugin {
                 format!("/containers/{new}/rename?name={}", deploy.plan.name),
             ),
             Step::Start => ("POST", format!("/containers/{new}/start")),
-            Step::Check => unreachable!("minuterie"),
+            Step::Check | Step::Pull => unreachable!("minuterie et flux"),
             Step::RemoveOld => ("DELETE", format!("/containers/{old}")),
             Step::DropNew => ("DELETE", format!("/containers/{new}?force=1")),
             Step::NameBack => {
@@ -283,15 +325,11 @@ impl DockerPlugin {
             // redemanderait un mot de passe. L'état est décrit, rien d'autre n'est tenté.
             Err(error) => {
                 deploy.failure.get_or_insert_with(|| error.to_owned());
-                deploy.end = Some(match step {
-                    Step::Pull => End::NoImage,
-                    _ => End::Broken,
-                });
+                deploy.end = Some(End::Broken);
                 return Some(Vec::new());
             }
         };
         let failure = match (code, step) {
-            (200..=299 | 304, Step::Pull) => pull_error(body),
             (200..=299 | 304, Step::Check) => stopped_early(body, english),
             (200..=299, Step::Create) => {
                 let json: Value = serde_json::from_str(body).unwrap_or(Value::Null);
@@ -323,11 +361,6 @@ impl DockerPlugin {
             return Some(self.go_on(step));
         }
         match step {
-            Step::Pull => {
-                deploy.failure = Some(failure);
-                deploy.end = Some(End::NoImage);
-                Some(Vec::new())
-            }
             Step::Create => {
                 deploy.failure = Some(failure);
                 // Seule une image manquante donne 404 à la création (réseaux : au démarrage).
@@ -409,6 +442,9 @@ impl DockerPlugin {
 
     pub(crate) fn deploy_view(&self, deploy: &Deploy) -> View {
         let name = &deploy.plan.name;
+        if let Some(pull) = &deploy.pull {
+            return pull.view(self.english, "deploy-pull-cancel");
+        }
         let Some(end) = deploy.end else {
             let doing = match deploy.step {
                 Step::Pull => self.tr("Téléchargement de l'image…", "Downloading the image…"),
@@ -461,10 +497,9 @@ impl DockerPlugin {
                     TextStyle::Strong,
                 ));
                 children.push(caption(failure));
-                children.push(caption(self.tr(
-                    "Rien n'a été modifié. Un très gros téléchargement peut être coupé par la limite de SSHRUST : lancez-le alors dans un terminal avec « docker pull ».",
-                    "Nothing was changed. A very large download may be cut by SSHRUST's limit: then run it in a terminal with \u{201c}docker pull\u{201d}.",
-                )));
+                children.push(caption(
+                    self.tr("Rien n'a été modifié.", "Nothing was changed."),
+                ));
                 buttons.push(action(
                     "deploy-pull",
                     Icon::Download,
@@ -539,13 +574,6 @@ impl DockerPlugin {
         children.push(row(buttons));
         View::Notice { tone, children }
     }
-}
-
-/// Le téléchargement répond 200 même quand il échoue : l'erreur est dans une de ses lignes.
-fn pull_error(body: &str) -> Option<String> {
-    body.lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find_map(|v| v["error"].as_str().map(str::to_owned))
 }
 
 /// Raison pour laquelle un conteneur tout juste démarré ne tient pas. Fini avec le code 0 :
@@ -709,6 +737,23 @@ mod tests {
         assert!(text.contains("web-old-aaaaaa") && text.contains("connection lost"));
     }
 
+    /// Joue le téléchargement demandé par `asked` jusqu'à sa fin.
+    fn pulled(plugin: &mut DockerPlugin, asked: &Response, data: &str) -> Response {
+        let Some(Request::DockerStream { id, path, post, .. }) = asked.requests.first() else {
+            panic!("{:?}", asked.requests);
+        };
+        assert!(*post && path == "/images/create?fromImage=nginx:latest");
+        let progress = plugin.handle(Event::DockerData {
+            id: id.clone(),
+            data: data.into(),
+        });
+        assert!(page(&progress).contains("deploy-pull-cancel"));
+        plugin.handle(Event::DockerEnd {
+            id: id.clone(),
+            error: None,
+        })
+    }
+
     #[test]
     fn a_missing_image_is_downloaded_only_on_request() {
         let mut plugin = editing(true);
@@ -727,18 +772,14 @@ mod tests {
 
         // Un téléchargement raté répond quand même 200.
         let pull = click(&mut plugin, "deploy-pull");
-        let call = calls(&pull)[0].clone();
-        assert_eq!(call.1, "POST /images/create?fromImage=nginx:latest");
-        let failed = reply(
+        let failed = pulled(
             &mut plugin,
-            &call.0,
-            200,
+            &pull,
             "{\"status\":\"x\"}\n{\"error\":\"denied\"}\n",
         );
         assert!(calls(&failed).is_empty() && page(&failed).contains("denied"));
         let pull = click(&mut plugin, "deploy-pull");
-        let id = calls(&pull)[0].0.clone();
-        let next = reply(&mut plugin, &id, 200, "{\"status\":\"done\"}\n");
+        let next = pulled(&mut plugin, &pull, "{\"status\":\"done\"}\n");
         let (asked, _) = play(&mut plugin, next, None);
         assert_eq!(asked, DONE[..8]);
     }
