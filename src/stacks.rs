@@ -9,11 +9,14 @@ use std::collections::{BTreeSet, VecDeque};
 
 use sshrust_plugin_sdk::api::{
     ButtonStyle, ComposeAction, ComposeDraft, ComposeOption, EditorMark, GridColumn, GridRow, Icon,
-    Language, Permission, Request, TabItem, TextStyle, Tone, UiEvent, View,
+    Language, Permission, Request, StackPlace, TabItem, TextStyle, Tone, UiEvent, View,
 };
 use sshrust_plugin_sdk::view::{button, card, muted, row, text};
 
+use serde_json::Value;
+
 use crate::detail::Log;
+use crate::history::{self, Clock, Past};
 use crate::lint::{self, Fix, Problem};
 use crate::{Container, DockerPlugin, Project, Tab, action, caption, is_safe_name, short, status};
 
@@ -26,6 +29,10 @@ const MAX_FILE: usize = 60 * 1024;
 const MAX_LIVE: usize = 24 * 1024;
 /// Lignes différentes montrées au plus en cas de conflit.
 const MAX_DIFF: usize = 60;
+/// Commandes finies dont la sortie est gardée en mémoire (une par stack).
+const MAX_RUNS: usize = 12;
+/// Lancements passés montrés pour une stack.
+const MAX_PAST_SHOWN: usize = 10;
 /// Paires de lignes comparées au plus pour les trouver (calcul compté par SSHRUST).
 const MAX_COMPARED: usize = 250_000;
 
@@ -51,6 +58,8 @@ enum FileState {
 #[derive(Debug)]
 struct File {
     path: String,
+    /// Le chemin est celui d'un conteneur : le vrai fichier.
+    place: Option<StackPlace>,
     env: bool,
     /// Numéro unique : l'éditeur gardé par SSHRUST n'est jamais celui d'un autre fichier.
     number: u64,
@@ -78,6 +87,7 @@ impl File {
         Self {
             env: path.ends_with("/.env"),
             path,
+            place: None,
             number,
             state: FileState::Loading,
             text: String::new(),
@@ -164,9 +174,13 @@ enum Step {
 #[derive(Debug)]
 struct Run {
     id: String,
+    project: String,
+    action: ComposeAction,
     command: String,
     log: Log,
     end: End,
+    /// Fin, à l'heure du serveur (demandée après coup).
+    time: Option<i64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -210,11 +224,19 @@ pub(crate) struct Stack {
     run: Option<Run>,
     confirm_down: bool,
     leave: Option<Leave>,
+    /// Déploiement en attente : variables que Docker remplacerait par du vide.
+    blank: Vec<String>,
 }
 
 impl Stack {
     fn dirty(&self) -> bool {
         self.files.iter().any(File::dirty)
+    }
+
+    /// Conteneur de l'outil qui a créé la stack et range ses fichiers.
+    fn owner(&self) -> Option<&str> {
+        let place = self.files.iter().find_map(|f| f.place.as_ref())?;
+        Some(&place.container)
     }
 
     /// Une écriture, une vérification ou une commande est en cours.
@@ -286,6 +308,21 @@ impl Stack {
 #[derive(Debug, Default)]
 pub(crate) struct Stacks {
     pub(crate) open: Option<Stack>,
+    /// Dernière commande des stacks refermées, peut-être encore en cours.
+    runs: Vec<Run>,
+    clock: Option<Clock>,
+    /// Commandes lancées depuis SSHRUST sur cet hôte, la plus récente d'abord.
+    past: Vec<Past>,
+    past_asked: bool,
+}
+
+impl Stacks {
+    fn run(&mut self, id: &str) -> Option<&mut Run> {
+        let open = self.open.as_mut().and_then(|s| s.run.as_mut());
+        open.into_iter()
+            .chain(self.runs.iter_mut())
+            .find(|r| r.id == id)
+    }
 }
 
 impl DockerPlugin {
@@ -331,6 +368,10 @@ impl DockerPlugin {
             }
         }
         let count = files.len();
+        self.put_away();
+        let runs = &mut self.stacks.runs;
+        let run = runs.iter().position(|r| r.project == project.name);
+        let run = run.map(|i| runs.remove(i));
         self.stacks.open = Some(Stack {
             pane: if count > 0 {
                 Pane::File(0)
@@ -345,13 +386,66 @@ impl DockerPlugin {
             verdict: Verdict::None,
             generation: 0,
             steps: VecDeque::new(),
-            run: None,
+            run,
             confirm_down: false,
             leave: None,
+            blank: Vec::new(),
         });
         self.error = None;
         self.notice = None;
-        self.refresh_stack()
+        let mut requests = self.refresh_stack();
+        if let Some(host) = self.host
+            && self.can(Permission::Storage)
+            && !std::mem::replace(&mut self.stacks.past_asked, true)
+        {
+            requests.push(Request::StorageGet {
+                key: format!("runs:{host}"),
+            });
+        }
+        requests
+    }
+
+    /// Referme la stack ; la sortie de sa dernière commande est gardée.
+    fn put_away(&mut self) {
+        if let Some(run) = self.stacks.open.take().and_then(|s| s.run) {
+            self.stacks.runs.insert(0, run);
+            self.stacks.runs.truncate(MAX_RUNS);
+        }
+    }
+
+    pub(crate) fn history_read(&mut self, key: &str, value: Option<&str>) {
+        if self.host.is_some_and(|h| key == format!("runs:{h}")) {
+            // Une commande finie pendant la lecture est plus récente que tout le reste.
+            self.stacks.past.extend(history::load(value.unwrap_or("")));
+        }
+    }
+
+    /// Heure du serveur : date les commandes qui viennent de finir et les retient.
+    pub(crate) fn clock_read(&mut self, json: &Value) -> Option<Request> {
+        let clock = json["SystemTime"].as_str().and_then(Clock::parse)?;
+        let stacks = &mut self.stacks;
+        stacks.clock = Some(clock);
+        let open = stacks.open.as_mut().and_then(|s| s.run.as_mut());
+        let mut new = false;
+        for run in open.into_iter().chain(stacks.runs.iter_mut()) {
+            if run.end == End::Running || run.time.is_some() {
+                continue;
+            }
+            run.time = Some(clock.now);
+            let past = Past {
+                project: run.project.clone(),
+                action: run.action,
+                ok: run.end == End::Done,
+                time: clock.now,
+            };
+            history::add(&mut stacks.past, past);
+            new = true;
+        }
+        let host = self.host.filter(|_| new)?;
+        self.can(Permission::Storage).then(|| Request::StorageSet {
+            key: format!("runs:{host}"),
+            value: Some(history::save(&self.stacks.past)),
+        })
     }
 
     /// Relit les services et les fichiers sans modification en cours.
@@ -368,6 +462,7 @@ impl DockerPlugin {
         let mut requests: Vec<Request> =
             idle.into_iter().filter_map(|i| self.read_file(i)).collect();
         requests.extend(self.read_services());
+        requests.extend(self.call("info", "GET", "/info".into()));
         requests
     }
 
@@ -469,9 +564,18 @@ impl DockerPlugin {
         } else {
             Vec::new()
         };
+        // Comme SSHRUST la lance : aux vrais emplacements, et sans les fichiers introuvables
+        // quand Docker peut s'en passer.
+        let by_name = matches!(action, ComposeAction::Down | ComposeAction::Restart);
+        let lost = stack
+            .files
+            .iter()
+            .any(|f| !f.env && matches!(f.state, FileState::Failed(_)));
         let mut command = format!("docker compose -p {}", stack.project.name);
-        for file in &stack.project.files {
-            command.push_str(&format!(" -f {file}"));
+        for path in stack.project.files.iter().filter(|_| !(by_name && lost)) {
+            let known = stack.files.iter().find(|f| f.path == *path);
+            let place = known.and_then(|f| f.place.as_ref());
+            command.push_str(&format!(" -f {}", place.map_or(path, |p| &p.path)));
         }
         command.push_str(match action {
             ComposeAction::Up => " up -d",
@@ -486,9 +590,12 @@ impl DockerPlugin {
         }
         stack.run = Some(Run {
             id: id.clone(),
+            project: stack.project.name.clone(),
+            action,
             command,
             log: Log::default(),
             end: End::Running,
+            time: None,
         });
         stack.pane = Pane::Output;
         stack.confirm_down = false;
@@ -551,8 +658,23 @@ impl DockerPlugin {
         let known = [
             (
                 "permission denied or missing folder",
-                "Fichier refusé : ni l’utilisateur SSH ni sudo ne peuvent l’ouvrir, ou son dossier n’existe plus.",
-                "File refused: neither the SSH user nor sudo can open it, or its folder is gone.",
+                "Fichier refusé : ni l’utilisateur SSH ni sudo ne peuvent l’ouvrir.",
+                "File refused: neither the SSH user nor sudo can open it.",
+            ),
+            (
+                "sudo asks for a password",
+                "Fichier réservé à root : SSHRUST a besoin du mot de passe sudo pour l’ouvrir. Cliquez sur Actualiser pour le donner.",
+                "File reserved to root: SSHRUST needs the sudo password to open it. Click Refresh to give it.",
+            ),
+            (
+                "no such folder on this server",
+                "Ce fichier n’est pas sur ce serveur. La stack a sans doute été créée par un outil qui garde ses fichiers sur une autre machine : modifiez-la et déployez-la depuis cet outil. « Redémarrer » et « Arrêter » marchent ici.",
+                "This file is not on this server. The stack was probably made by a tool that keeps its files on another machine: change and deploy it from that tool. \u{201c}Restart\u{201d} and \u{201c}Stop\u{201d} work here.",
+            ),
+            (
+                "several containers have a file at this path",
+                "Plusieurs conteneurs ont un fichier à cet endroit : SSHRUST ne peut pas savoir lequel est le bon.",
+                "Several containers have a file at this path: SSHRUST cannot tell which one is right.",
             ),
             (
                 "not a regular file",
@@ -603,6 +725,7 @@ impl DockerPlugin {
         id: &str,
         content: Option<String>,
         version: Option<String>,
+        place: Option<StackPlace>,
     ) -> bool {
         let english = self.english;
         let Some(stack) = &mut self.stacks.open else {
@@ -616,6 +739,7 @@ impl DockerPlugin {
             return false;
         };
         file.waiting = None;
+        file.place = place;
         if file.state == FileState::Conflict {
             file.theirs = Some((content, version));
         } else if !file.dirty() {
@@ -675,18 +799,17 @@ impl DockerPlugin {
     /// Demande de la stack finie sur une erreur ; `false` = pas pour elle.
     pub(crate) fn stack_ended(&mut self, id: &str, error: &str) -> bool {
         let reason = self.file_error(error);
+        if let Some(run) = self.stacks.run(id) {
+            run.end = End::Failed(reason);
+            return true;
+        }
         let Some(stack) = &mut self.stacks.open else {
             return false;
         };
-        if let Some(run) = stack.run.as_mut().filter(|r| r.id == id) {
-            run.end = End::Failed(error.to_owned());
-            stack.steps.clear();
-            return true;
-        }
         if matches!(&stack.verdict, Verdict::Running(running) if running == id) {
             stack.verdict = Verdict::None;
             stack.steps.clear();
-            self.error = Some(error.to_owned());
+            self.error = Some(reason);
             return true;
         }
         let Some(file) = stack
@@ -708,10 +831,10 @@ impl DockerPlugin {
 
     /// Sortie d'une commande suivie ; `None` = pas pour une stack, sinon « à redessiner ».
     pub(crate) fn stack_data(&mut self, id: &str, data: &str) -> Option<bool> {
-        let stack = self.stacks.open.as_mut()?;
-        let run = stack.run.as_mut().filter(|r| r.id == id)?;
-        run.log.push(data);
-        Some(self.tab == Tab::Compose && stack.pane == Pane::Output)
+        self.stacks.run(id)?.log.push(data);
+        let shown =
+            |s: &Stack| s.pane == Pane::Output && s.run.as_ref().is_some_and(|r| r.id == id);
+        Some(self.tab == Tab::Compose && self.stacks.open.as_ref().is_some_and(shown))
     }
 
     /// Fin d'une commande de la stack ; `None` = pas pour elle.
@@ -723,8 +846,7 @@ impl DockerPlugin {
         stderr: &str,
     ) -> Option<Vec<Request>> {
         let english = self.english;
-        let stack = self.stacks.open.as_mut()?;
-        if let Some(run) = stack.run.as_mut().filter(|r| r.id == id) {
+        if let Some(run) = self.stacks.run(id) {
             run.log.end(None);
             if code == Some(0) {
                 run.end = End::Done;
@@ -734,8 +856,14 @@ impl DockerPlugin {
                 run.end = End::Failed(format!("code {code}"));
             }
             // Même après un échec, une partie des conteneurs a pu changer.
-            return Some(self.refresh());
+            let mut requests = self.refresh();
+            // Stack refermée ou autre onglet : l'heure de fin est demandée quand même.
+            if self.stacks.open.is_none() || self.tab != Tab::Compose {
+                requests.extend(self.call("info", "GET", "/info".into()));
+            }
+            return Some(requests);
         }
+        let stack = self.stacks.open.as_mut()?;
         if !matches!(&stack.verdict, Verdict::Running(running) if running == id) {
             return None;
         }
@@ -757,6 +885,14 @@ impl DockerPlugin {
         stack.generation += 1;
         stack.verdict = Verdict::Done(problems, about);
         if ok {
+            // Un outil comme Dockhand garde des variables hors du `.env` : déployer sans elles
+            // viderait un mot de passe. Demandé d'abord.
+            if !stack.steps.is_empty() && stack.owner().is_some() {
+                stack.blank = blank_variables(output);
+                if !stack.blank.is_empty() {
+                    return Some(Vec::new());
+                }
+            }
             if stack.steps.is_empty() {
                 self.notice = Some(self.tr("Fichier valide.", "Valid file.").into());
             }
@@ -781,7 +917,7 @@ impl DockerPlugin {
     }
 
     fn close_stack(&mut self) -> Vec<Request> {
-        self.stacks.open = None;
+        self.put_away();
         self.error = None;
         self.notice = None;
         self.refresh()
@@ -840,6 +976,10 @@ impl DockerPlugin {
                     stack.verdict = Verdict::None;
                 }
                 stack.recheck(english);
+                // La vérification portait sur l'ancien texte : le déploiement est abandonné.
+                if !std::mem::take(&mut stack.blank).is_empty() {
+                    stack.steps.clear();
+                }
                 Some(Vec::new())
             }
             UiEvent::Submit { id } => {
@@ -922,6 +1062,18 @@ impl DockerPlugin {
                     self.choose_host(Some(host))
                 }
             },
+            "stack-blank-yes" => {
+                if std::mem::take(&mut stack.blank).is_empty() {
+                    return Some(Vec::new());
+                }
+                self.advance()
+            }
+            "stack-blank-no" => {
+                if !std::mem::take(&mut stack.blank).is_empty() {
+                    stack.steps.clear();
+                }
+                Vec::new()
+            }
             "stack-save" => self.save_all(None),
             "stack-check" => {
                 if stack.busy() {
@@ -1221,6 +1373,9 @@ impl DockerPlugin {
         if let Some(leave) = stack.leave.filter(|_| dirty) {
             out.push(self.leave_view(stack, leave));
         }
+        if !stack.blank.is_empty() {
+            out.push(self.blank_view(stack));
+        }
         out.push(self.manage_view(stack, busy));
         if stack.files.is_empty() {
             out.push(View::Notice {
@@ -1241,6 +1396,39 @@ impl DockerPlugin {
             Pane::Output => out.push(self.output_view(stack)),
         }
         out
+    }
+
+    fn blank_view(&self, stack: &Stack) -> View {
+        let owner = stack.owner().unwrap_or("?");
+        let shown = stack.blank.iter().take(MAX_SHOWN);
+        let names = shown.cloned().collect::<Vec<_>>().join(", ");
+        let why = if self.english {
+            format!(
+                "These variables have no value here: {names}. \u{201c}{owner}\u{201d}, which made this stack, may keep them itself, outside the .env file. Docker would replace them with an empty text: a password could be lost for the containers."
+            )
+        } else {
+            format!(
+                "Ces variables n’ont pas de valeur ici : {names}. « {owner} », qui a créé cette stack, les garde peut-être lui-même, hors du fichier .env. Docker les remplacerait par du vide : un mot de passe pourrait manquer aux conteneurs."
+            )
+        };
+        View::Notice {
+            tone: Tone::Warning,
+            children: vec![
+                text(why, TextStyle::Body),
+                row(vec![
+                    button(
+                        "stack-blank-yes",
+                        self.tr("Déployer quand même", "Deploy anyway"),
+                        ButtonStyle::Danger,
+                    ),
+                    button(
+                        "stack-blank-no",
+                        self.tr("Annuler", "Cancel"),
+                        ButtonStyle::Secondary,
+                    ),
+                ]),
+            ],
+        }
     }
 
     fn leave_view(&self, stack: &Stack, leave: Leave) -> View {
@@ -1447,15 +1635,33 @@ impl DockerPlugin {
             },
             marks,
         });
-        main.push(View::Lines {
-            children: vec![
-                text(file.path.clone(), TextStyle::MonoCaption),
-                caption(self.tr(
-                    "Ctrl+S enregistre, Ctrl+Z annule",
-                    "Ctrl+S saves, Ctrl+Z undoes",
-                )),
-            ],
-        });
+        let mut under = vec![
+            text(
+                file.place.as_ref().map_or(&file.path, |p| &p.path).clone(),
+                TextStyle::MonoCaption,
+            ),
+            caption(self.tr(
+                "Ctrl+S enregistre, Ctrl+Z annule",
+                "Ctrl+S saves, Ctrl+Z undoes",
+            )),
+        ];
+        if let Some(place) = &file.place {
+            under.insert(
+                1,
+                caption(if self.english {
+                    format!(
+                        "File of \u{201c}{}\u{201d}, which sees it as {}",
+                        place.container, file.path
+                    )
+                } else {
+                    format!(
+                        "Fichier de « {} », qui le voit comme {}",
+                        place.container, file.path
+                    )
+                }),
+            );
+        }
+        main.push(View::Lines { children: under });
         if file.env {
             main.push(row(vec![button(
                 "stack-env-hide",
@@ -1767,16 +1973,21 @@ impl DockerPlugin {
         ])
     }
 
+    /// Dernière commande, conteneurs en place et lancements passés.
     fn output_view(&self, stack: &Stack) -> View {
-        let Some(run) = &stack.run else {
-            return View::Split {
-                main: vec![card(vec![muted(self.tr(
-                    "Rien n’a été lancé depuis l’ouverture de cette stack.",
-                    "Nothing was run since this stack was opened.",
-                ))])],
-                side: vec![self.options_view(stack)],
-            };
-        };
+        let mut main = Vec::new();
+        if let Some(run) = &stack.run {
+            main.push(self.run_view(run));
+        }
+        main.push(self.deployed_view(stack));
+        main.extend(self.past_view(stack));
+        View::Split {
+            main,
+            side: vec![self.options_view(stack)],
+        }
+    }
+
+    fn run_view(&self, run: &Run) -> View {
         let (label, tone) = match &run.end {
             End::Running => (self.tr("En cours…", "Running…").to_owned(), Tone::Info),
             End::Done => (self.tr("Réussi", "Succeeded").to_owned(), Tone::Success),
@@ -1800,6 +2011,124 @@ impl DockerPlugin {
             View::Log { lines },
         ])
     }
+
+    fn when(&self, time: i64) -> String {
+        match &self.stacks.clock {
+            Some(clock) if time > 0 => clock.describe(time, self.english),
+            _ => "—".into(),
+        }
+    }
+
+    /// Ce qui tourne depuis le dernier déploiement, fait ici ou par un autre outil.
+    fn deployed_view(&self, stack: &Stack) -> View {
+        let title = text(
+            self.tr("Conteneurs en place", "Containers in place"),
+            TextStyle::Strong,
+        );
+        let Some(services) = &stack.services else {
+            return card(vec![title, muted(self.tr("Chargement…", "Loading…"))]);
+        };
+        let Some(last) = services.iter().map(|c| c.created).max() else {
+            return card(vec![
+                title,
+                muted(self.tr(
+                    "Aucun conteneur : la stack n’est pas déployée.",
+                    "No container: the stack is not deployed.",
+                )),
+            ]);
+        };
+        let column = |title: &str, width| GridColumn {
+            title: title.into(),
+            width,
+        };
+        let mut sorted: Vec<&Container> = services.iter().collect();
+        sorted.sort_by_key(|c| std::cmp::Reverse(c.created));
+        let rows = sorted.into_iter().take(50).map(|c| GridRow {
+            id: c.id.clone(),
+            cells: vec![
+                text(c.name.clone(), TextStyle::Strong),
+                text(c.image.clone(), TextStyle::MonoCaption),
+                text(self.when(c.created), TextStyle::Body),
+            ],
+            selected: false,
+            checked: None,
+        });
+        card(vec![
+            title,
+            text(
+                format!(
+                    "{} {}",
+                    self.tr("Dernier changement :", "Last change:"),
+                    self.when(last)
+                ),
+                TextStyle::Body,
+            ),
+            caption(self.tr(
+                "Docker ne garde ni la liste ni la sortie des déploiements faits par un autre outil : il ne reste que la date de création des conteneurs. Un déploiement qui n’a rien changé n’y apparaît pas.",
+                "Docker keeps neither the list nor the output of deployments made by another tool: only the creation date of the containers is left. A deployment that changed nothing does not show here.",
+            )),
+            View::Grid {
+                id: "services".into(),
+                columns: vec![
+                    column(self.tr("Conteneur", "Container"), 34),
+                    column("Image", 34),
+                    column(self.tr("Créé", "Created"), 32),
+                ],
+                rows: rows.collect(),
+                check_all: None,
+            },
+        ])
+    }
+
+    fn past_view(&self, stack: &Stack) -> Option<View> {
+        let mine = |p: &&Past| p.project == stack.project.name;
+        let rows: Vec<View> = self
+            .stacks
+            .past
+            .iter()
+            .filter(mine)
+            .take(MAX_PAST_SHOWN)
+            .map(|p| {
+                let action = match p.action {
+                    ComposeAction::Up => self.tr("Déploiement", "Deployment"),
+                    ComposeAction::Down => self.tr("Arrêt et suppression", "Stop and removal"),
+                    ComposeAction::Restart => self.tr("Redémarrage", "Restart"),
+                    _ => self.tr("Téléchargement des images", "Image pull"),
+                };
+                let (label, tone) = if p.ok {
+                    (self.tr("Réussi", "Succeeded"), Tone::Success)
+                } else {
+                    (self.tr("Échec", "Failed"), Tone::Error)
+                };
+                View::Bar {
+                    start: vec![text(action, TextStyle::Body), status(label, tone)],
+                    end: vec![muted(self.when(p.time))],
+                }
+            })
+            .collect();
+        if rows.is_empty() {
+            return None;
+        }
+        let mut children = vec![text(
+            self.tr("Lancés depuis SSHRUST", "Run from SSHRUST"),
+            TextStyle::Strong,
+        )];
+        children.extend(rows);
+        Some(card(children))
+    }
+}
+
+/// Variables que `docker compose config` dit sans valeur.
+fn blank_variables(output: &str) -> Vec<String> {
+    let mut names: Vec<String> = output
+        .lines()
+        .filter(|l| l.contains("variable is not set"))
+        .filter_map(|l| l.split_once("The ")?.1.split_once(" variable is not set"))
+        .map(|(name, _)| name.trim_matches(['\\', '"']).to_owned())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 /// Lignes différentes entre deux textes, avec le numéro de ligne de chaque endroit.
@@ -2028,6 +2357,7 @@ mod tests {
             file: String::new(),
             content: content.map(str::to_owned),
             version: content.map(|_| version.to_owned()),
+            place: None,
         })
     }
 
@@ -2167,6 +2497,159 @@ mod tests {
         // Le même bouton, d'une page plus ancienne : ignoré.
         click(&mut plugin, &fix);
         assert_eq!(editor(&plugin.view()).unwrap().1, text);
+    }
+
+    /// Stack `web` d'un outil dans un conteneur.
+    fn managed() -> DockerPlugin {
+        let (mut plugin, _) = plugin(true);
+        let row = "web".into();
+        let response = ui(
+            &mut plugin,
+            UiEvent::Row {
+                id: "stacks".into(),
+                row,
+            },
+        );
+        for ((id, path), content) in reads(&response).into_iter().zip([COMPOSE, "PASS=x\n"]) {
+            plugin.handle(Event::StackFile {
+                id,
+                content: Some(content.into()),
+                version: Some("v1".into()),
+                place: Some(StackPlace {
+                    path: path.replace("/srv/", "/opt/dockhand/stacks/"),
+                    container: "dockhand".into(),
+                }),
+                file: path,
+            });
+        }
+        plugin
+    }
+
+    const BLANK: &str = r#"time="2026-12-26T05:00:00+01:00" level=warning msg="The \"TOKEN\" variable is not set. Defaulting to a blank string.""#;
+
+    #[test]
+    fn the_real_file_is_shown_and_blank_variables_stop_the_deployment() {
+        let mut plugin = managed();
+        let shown = page(&mut plugin);
+        assert!(shown.contains("/opt/dockhand/stacks/web/compose.yml"));
+        assert!(shown.contains("Fichier de « dockhand », qui le voit comme /srv/web/compose.yml"));
+        for answer in ["stack-blank-no", "stack-blank-yes"] {
+            let check = click(&mut plugin, "stack-deploy");
+            let waiting = output(&mut plugin, &compose_id(&check), 0, "", BLANK);
+            assert!(waiting.requests.is_empty());
+            assert!(page(&mut plugin).contains("Ces variables n’ont pas de valeur ici : TOKEN."));
+            let next = composes(&click(&mut plugin, answer));
+            if answer == "stack-blank-yes" {
+                assert_eq!(next[0].1, ComposeAction::Up);
+                assert!(
+                    page(&mut plugin).contains("-f /opt/dockhand/stacks/web/compose.yml up -d")
+                );
+            } else {
+                assert!(next.is_empty());
+                assert!(!page(&mut plugin).contains("n’ont pas de valeur ici"));
+            }
+        }
+        // Une stack ordinaire se déploie comme dans un terminal.
+        let mut plugin = opened();
+        let check = click(&mut plugin, "stack-deploy");
+        let up = output(&mut plugin, &compose_id(&check), 0, "", BLANK);
+        assert_eq!(composes(&up)[0].1, ComposeAction::Up);
+    }
+
+    /// Réponse à la demande `/info` ou `/containers` d'une réponse du plugin.
+    fn reply(plugin: &mut DockerPlugin, from: &Response, path: &str, body: &str) -> Response {
+        let id = from.requests.iter().find_map(|r| match r {
+            Request::Docker { id, path: p, .. } if p.starts_with(path) => Some(id.clone()),
+            _ => None,
+        });
+        plugin.handle(Event::DockerReply {
+            id: id.expect("une demande"),
+            status: 200,
+            body: body.into(),
+        })
+    }
+
+    #[test]
+    fn past_deployments_are_dated_and_their_output_survives_closing() {
+        const NOW: &str = r#"{"SystemTime":"2026-12-26T05:10:00.5+01:00"}"#;
+        let (mut plugin, _) = plugin(true);
+        plugin.granted.push(Permission::Storage);
+        let open = |plugin: &mut DockerPlugin| {
+            let row = "web".into();
+            ui(
+                plugin,
+                UiEvent::Row {
+                    id: "stacks".into(),
+                    row,
+                },
+            )
+        };
+        let response = open(&mut plugin);
+        assert!(response.requests.contains(&Request::StorageGet {
+            key: "runs:4".into()
+        }));
+        plugin.handle(Event::Stored {
+            key: "runs:4".into(),
+            value: Some(r#"[{"p":"web","a":"restart","ok":false,"t":1797998400},{"p":"autre","a":"up","ok":true,"t":1}]"#.into()),
+        });
+        // Déployée par un autre outil : date des conteneurs.
+        reply(&mut plugin, &response, "/info", NOW);
+        let list = r#"[{"Id":"aaaa1111","Names":["/web-1"],"Image":"nginx","State":"running","Status":"Up 2 days","Created":1798085400}]"#;
+        reply(&mut plugin, &response, "/containers/json", list);
+        select(&mut plugin, "stack-tab", "output");
+        let shown = page(&mut plugin);
+        assert!(
+            shown.contains("Dernier changement : 24/12/2026 05:10 · il y a 2 j"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("Redémarrage")
+                && !shown.contains("Téléchargement des images\", style: Body")
+        );
+
+        // Lancée d'ici puis refermée : la fin est vue, retenue, et la sortie retrouvée.
+        let id = compose_id(&click(&mut plugin, "stack-restart"));
+        let _ = click(&mut plugin, "stack-close");
+        plugin.handle(Event::DockerData {
+            id: id.clone(),
+            data: "web-1 Started\n".into(),
+        });
+        let done = output(&mut plugin, &id, 0, "", "");
+        let stored = reply(&mut plugin, &done, "/info", NOW);
+        let saved = stored.requests.iter().find_map(|r| match r {
+            Request::StorageSet { key, value } if key == "runs:4" => value.clone(),
+            _ => None,
+        });
+        let saved = history::load(&saved.expect("retenu"));
+        assert_eq!(saved.len(), 3);
+        assert!(saved[0].ok && saved[0].project == "web");
+        open(&mut plugin);
+        select(&mut plugin, "stack-tab", "output");
+        let shown = page(&mut plugin);
+        assert!(shown.contains("web-1 Started") && shown.contains("à l’instant"));
+    }
+
+    #[test]
+    fn a_stack_kept_on_another_machine_says_so() {
+        let (mut plugin, _) = plugin(true);
+        let row = "web".into();
+        let response = ui(
+            &mut plugin,
+            UiEvent::Row {
+                id: "stacks".into(),
+                row,
+            },
+        );
+        for (id, _) in reads(&response) {
+            end(
+                &mut plugin,
+                &id,
+                "stack file: no such folder on this server",
+            );
+        }
+        assert!(page(&mut plugin).contains("Ce fichier n’est pas sur ce serveur."));
+        click(&mut plugin, "stack-restart");
+        assert!(page(&mut plugin).contains("docker compose -p web restart"));
     }
 
     #[test]

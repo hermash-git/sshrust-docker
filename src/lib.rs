@@ -9,6 +9,7 @@ mod containers;
 mod deploy;
 mod detail;
 mod form;
+mod history;
 mod lint;
 mod stacks;
 
@@ -67,6 +68,8 @@ pub struct Container {
     pub ports: String,
     /// Projet compose (étiquette `com.docker.compose.project`), vide sans projet.
     pub project: String,
+    /// Création (secondes depuis 1970), 0 si inconnue.
+    pub created: i64,
 }
 
 /// Projet listé par `docker compose ls --all --format json`.
@@ -407,6 +410,10 @@ impl DockerPlugin {
             return Vec::new();
         };
         if !(200..300).contains(&status) && status != 304 {
+            // L'heure du serveur ne sert qu'à l'affichage des dates.
+            if purpose == "info" {
+                return Vec::new();
+            }
             if purpose == "form-image" {
                 // Image supprimée depuis : le conteneur se recrée sans elle.
                 self.open_form(&Value::Null);
@@ -464,6 +471,7 @@ impl DockerPlugin {
                 self.services_read(containers(&json));
                 Vec::new()
             }
+            "info" => self.clock_read(&json).into_iter().collect(),
             "form-networks" => {
                 if let Some(form) = &mut self.form {
                     form.networks = self::networks(&json)
@@ -729,6 +737,10 @@ impl Plugin for DockerPlugin {
                 }
                 Vec::new()
             }
+            Event::Stored { key, value } => {
+                self.history_read(&key, value.as_deref());
+                Vec::new()
+            }
             Event::Ui(ui) => self.on_ui(ui),
             Event::DockerReply { id, status, body } => {
                 if let Some(requests) = self.deploy_reply(&id, Ok((status, &body))) {
@@ -757,9 +769,10 @@ impl Plugin for DockerPlugin {
                 id,
                 content,
                 version,
+                place,
                 ..
             } => {
-                if !self.stack_file(&id, content, version) {
+                if !self.stack_file(&id, content, version, place) {
                     return quiet(Vec::new());
                 }
                 Vec::new()
@@ -968,6 +981,7 @@ pub fn containers(json: &Value) -> Vec<Container> {
                     .filter(|p| is_project_name(p))
                     .unwrap_or_default()
                     .to_owned(),
+                created: c["Created"].as_i64().unwrap_or(0),
             })
         })
         .collect()
