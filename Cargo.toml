@@ -16,7 +16,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 # API 0.5 is not in a published SSHRUST yet: fixed commit of its `dev` branch. Back to a tag
 # before publishing a release of the plugin.
-sshrust-plugin-sdk = { git = "https://github.com/hermash-git/SSHrust", rev = "27b0b638a01406000598ba18cf89020d64e8d7bb" }
+sshrust-plugin-sdk = { git = "https://github.com/hermash-git/SSHrust", rev = "563a7f5983475207e39bb7642f989784de41b730" }
 serde_json = "1"
 
 [lints.rust]

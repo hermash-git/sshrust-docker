@@ -7,7 +7,7 @@ api = "0.5"
 author = "SSHRUST"
 description = { fr = "Conteneurs, images, volumes et réseaux de vos serveurs, par la connexion SSH. Rien à installer sur le serveur.", en = "Containers, images, volumes and networks of your servers, through the SSH connection. Nothing to install on the server." }
 public_key = "RWRk43am3UvFU75+romwhrBuJx4qjKIKUkRgpypVjJAaIlmNdBbRZ4aq"
-permissions = ["docker", "hosts.read", "storage"]
+permissions = ["docker", "docker.files", "hosts.read", "storage"]
 
 [[section]]
 id = "main"

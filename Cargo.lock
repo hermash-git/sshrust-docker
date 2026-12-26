@@ -78,7 +78,7 @@ dependencies = [
 [[package]]
 name = "sshrust-plugin-api"
 version = "0.4.1"
-source = "git+https://github.com/hermash-git/SSHrust?rev=27b0b638a01406000598ba18cf89020d64e8d7bb#27b0b638a01406000598ba18cf89020d64e8d7bb"
+source = "git+https://github.com/hermash-git/SSHrust?rev=563a7f5983475207e39bb7642f989784de41b730#563a7f5983475207e39bb7642f989784de41b730"
 dependencies = [
  "serde",
 ]
@@ -94,7 +94,7 @@ dependencies = [
 [[package]]
 name = "sshrust-plugin-sdk"
 version = "0.4.1"
-source = "git+https://github.com/hermash-git/SSHrust?rev=27b0b638a01406000598ba18cf89020d64e8d7bb#27b0b638a01406000598ba18cf89020d64e8d7bb"
+source = "git+https://github.com/hermash-git/SSHrust?rev=563a7f5983475207e39bb7642f989784de41b730#563a7f5983475207e39bb7642f989784de41b730"
 dependencies = [
  "serde_json",
  "sshrust-plugin-api",

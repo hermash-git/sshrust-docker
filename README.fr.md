@@ -10,13 +10,14 @@ Rien n’est installé sur le serveur ; SSHRUST joint `/var/run/docker.sock` par
 - Fiche d’un conteneur : journal en direct (recherche, alertes seules, pause, heures), processeur, mémoire, réseau et disque, variables (masquées tant que vous ne les demandez pas), montages, réseaux, processus ; renommer, changer les limites, mettre en pause, tuer, supprimer.
 - Nouveau conteneur, ou modifier et recréer : image, commande, ports, volumes, variables, limites. Le nouveau est préparé d’abord ; s’il est refusé ou s’arrête aussitôt, l’ancien est remis en place.
 - Images, volumes, réseaux : liste, suppression (deux clics).
-- Projets compose : liste, `up -d`, redémarrage, mise à jour des images, `down` (deux clics), avec la sortie de la commande.
+- Stacks (projets compose) : démarrer, redémarrer, télécharger les images, `down` (confirmé), conteneurs de la stack, options et sortie en direct d’un déploiement.
+- Fichiers compose et `.env` modifiés sur place : numéros de ligne, couleurs, annulation ; réseaux et volumes non définis, ports sensibles ouverts à tous, variables manquantes… trouvés pendant la frappe, avec une correction quand elle est sûre ; Docker vérifie le fichier avant qu’il soit enregistré et déployé. Valeurs du `.env` masquées jusqu’à votre demande. Un fichier changé sur le serveur n’est jamais écrasé sans vous montrer les différences.
 - « Shell » dans un conteneur en marche : SSHRUST vous demande confirmation, puis ouvre un onglet terminal avec `docker exec -it`.
 - Sans le socket transféré, la même chose par `docker system dial-stdio`, et `sudo` après une fenêtre de SSHRUST.
 - Hôte choisi parmi ceux où vous avez coché Docker dans la carte du plugin ; le dernier est retenu.
 
 Permissions : `docker` (donnée hôte par hôte ; l’accès à Docker est un accès root sur ce serveur),
-`hosts.read` (noms des hôtes, jamais un secret), `storage` (l’hôte retenu).
+`docker.files` (fichiers compose et `.env` des stacks, sur les mêmes hôtes), `hosts.read` (noms des hôtes, jamais un secret), `storage` (l’hôte retenu).
 
 Compilation : `cargo build --release --target wasm32-unknown-unknown`.
 Tests : `cargo test`.

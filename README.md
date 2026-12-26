@@ -10,13 +10,14 @@ Nothing is installed on the server; SSHRUST reaches `/var/run/docker.sock` over 
 - Container card: live log (search, alerts only, pause, times), CPU, memory, network and disk, variables (masked until you ask), mounts, networks, processes; rename, change limits, pause, kill, delete.
 - New container, or edit and recreate one: image, command, ports, volumes, variables, limits. The new container is prepared first; if it is refused or stops at once, the old one is put back.
 - Images, volumes, networks: list, delete (two clicks).
-- Compose projects: list, `up -d`, restart, pull, `down` (two clicks), with the command output.
+- Stacks (compose projects): start, restart, pull, `down` (confirmed), containers of the stack, options and live output of a deployment.
+- Compose files and `.env` edited in place: line numbers, colours, undo; undefined networks and volumes, sensitive ports open to everyone, missing variables… found while typing, with a correction when it is safe; Docker checks the file before it is saved and deployed. `.env` values hidden until you ask. A file changed on the server is never overwritten without showing you the differences.
 - "Shell" in a running container: SSHRUST asks you, then opens a terminal tab with `docker exec -it`.
 - Without the forwarded socket, the same through `docker system dial-stdio`, and `sudo` after a SSHRUST window.
 - Host chosen among the hosts where you ticked Docker in the plugin card; the last one is remembered.
 
 Permissions: `docker` (given host by host; Docker access is root access on that server),
-`hosts.read` (host names, never a secret), `storage` (the remembered host).
+`docker.files` (compose files and `.env` of the stacks, on the same hosts), `hosts.read` (host names, never a secret), `storage` (the remembered host).
 
 Build: `cargo build --release --target wasm32-unknown-unknown`.
 Tests: `cargo test`.

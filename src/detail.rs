@@ -98,7 +98,7 @@ impl Default for Log {
 }
 
 impl Log {
-    fn push(&mut self, data: &str) {
+    pub(crate) fn push(&mut self, data: &str) {
         let mut text = std::mem::take(&mut self.partial);
         text.push_str(data);
         let mut lines: Vec<&str> = text.split('\n').collect();
@@ -115,7 +115,7 @@ impl Log {
         self.lines.drain(..extra);
     }
 
-    fn end(&mut self, error: Option<&str>) {
+    pub(crate) fn end(&mut self, error: Option<&str>) {
         self.following = None;
         self.ended = error.is_none();
         if !self.partial.is_empty() {
@@ -127,7 +127,7 @@ impl Log {
         }
     }
 
-    fn all(&self) -> &[String] {
+    pub(crate) fn all(&self) -> &[String] {
         self.frozen.as_ref().map_or(&self.lines, |(lines, _)| lines)
     }
 
