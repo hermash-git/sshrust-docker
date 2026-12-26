@@ -14,6 +14,7 @@ mod history;
 mod images;
 mod lint;
 mod networks;
+mod overview;
 mod pull;
 mod resources;
 mod stacks;
@@ -36,6 +37,7 @@ use form::Form;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Tab {
     #[default]
+    Overview,
     Containers,
     Images,
     Volumes,
@@ -44,7 +46,8 @@ pub enum Tab {
 }
 
 impl Tab {
-    const ALL: [Tab; 5] = [
+    const ALL: [Tab; 6] = [
+        Self::Overview,
         Self::Containers,
         Self::Images,
         Self::Volumes,
@@ -54,6 +57,7 @@ impl Tab {
 
     fn id(self) -> &'static str {
         match self {
+            Self::Overview => "tab-overview",
             Self::Containers => "tab-containers",
             Self::Images => "tab-images",
             Self::Volumes => "tab-volumes",
@@ -122,6 +126,8 @@ pub struct DockerPlugin {
     /// Volume parcouru, et conteneurs temporaires à supprimer dès que leur nom est connu.
     browse: Option<browse::Browse>,
     browse_orphans: BTreeMap<String, u64>,
+    /// Chiffres clés, place disque et activité.
+    overview: overview::Overview,
     projects: Vec<Project>,
     /// Stack ouverte (fichiers, vérification, déploiement).
     stacks: stacks::Stacks,
@@ -231,6 +237,13 @@ impl DockerPlugin {
 
     fn refresh(&mut self) -> Vec<Request> {
         let path = match self.tab {
+            Tab::Overview => {
+                let mut requests = self.refresh_overview();
+                if self.version.is_none() {
+                    requests.extend(self.call("version", "GET", "/version".into()));
+                }
+                return requests;
+            }
             Tab::Containers => "/containers/json?all=1".into(),
             Tab::Images | Tab::Volumes | Tab::Networks => {
                 let mut requests = self.refresh_resources();
@@ -271,6 +284,7 @@ impl DockerPlugin {
         self.volume_sizes.clear();
         self.build_cache = None;
         self.updates = images::Updates::default();
+        self.overview = overview::Overview::default();
         self.projects.clear();
         self.stacks = stacks::Stacks::default();
         self.detail = None;
@@ -315,6 +329,22 @@ impl DockerPlugin {
         true
     }
 
+    fn open_tab(&mut self, tab: Tab) -> Vec<Request> {
+        let mut requests = self.stop_following();
+        requests.extend(self.close_browse());
+        self.res = resources::Resources::default();
+        self.list.hide();
+        if let Some(form) = &mut self.form {
+            form.park();
+        }
+        self.tab = tab;
+        self.detail = None;
+        self.notice = None;
+        self.error = None;
+        requests.extend(self.refresh());
+        requests
+    }
+
     fn on_ui(&mut self, event: UiEvent) -> Vec<Request> {
         if self.tab == Tab::Containers {
             if self.form_ui(&event) {
@@ -323,6 +353,9 @@ impl DockerPlugin {
             if let Some(requests) = self.detail_ui(&event) {
                 return requests;
             }
+        }
+        if let Some(requests) = self.overview_ui(&event) {
+            return requests;
         }
         if let Some(requests) = self.stack_ui(&event) {
             return requests;
@@ -338,19 +371,7 @@ impl DockerPlugin {
                 let Some(tab) = Tab::ALL.into_iter().find(|t| t.id() == value) else {
                     return Vec::new();
                 };
-                let mut requests = self.stop_following();
-                requests.extend(self.close_browse());
-                self.res = resources::Resources::default();
-                self.list.hide();
-                if let Some(form) = &mut self.form {
-                    form.park();
-                }
-                self.tab = tab;
-                self.detail = None;
-                self.notice = None;
-                self.error = None;
-                requests.extend(self.refresh());
-                requests
+                self.open_tab(tab)
             }
             UiEvent::Select { id, value } if id == "host" => {
                 let host = self
@@ -366,6 +387,7 @@ impl DockerPlugin {
                     "refresh" => {
                         self.error = None;
                         self.list.stop_round();
+                        self.renew_overview();
                         let mut requests = self.refresh();
                         requests.extend(self.refresh_detail());
                         requests
@@ -420,7 +442,7 @@ impl DockerPlugin {
         };
         if !(200..300).contains(&status) && status != 304 {
             // L'heure du serveur ne sert qu'à l'affichage des dates.
-            if purpose == "info" || self.resource_failed(purpose) {
+            if purpose == "info" || self.overview_failed(purpose) || self.resource_failed(purpose) {
                 return Vec::new();
             }
             if purpose == "form-image" {
@@ -456,7 +478,7 @@ impl DockerPlugin {
                     self.error = None;
                 }
                 match self.tab {
-                    Tab::Containers => {
+                    Tab::Overview | Tab::Containers => {
                         self.containers = containers(&json);
                         let mut changed = false;
                         if let Some(detail) = &mut self.detail
@@ -483,6 +505,11 @@ impl DockerPlugin {
                 Vec::new()
             }
             "info" => self.clock_read(&json).into_iter().collect(),
+            "machine" => self.machine_read(&json),
+            "disk" => {
+                self.disk_read(&json);
+                Vec::new()
+            }
             "form-networks" => {
                 if let Some(form) = &mut self.form {
                     form.networks = networks::networks(&json)
@@ -525,6 +552,7 @@ impl DockerPlugin {
         }
         // Demande simple qui a échoué (connexion, socket refusé…).
         if let Some(purpose) = self.purpose_of(id)
+            && !self.overview_failed(purpose)
             && !self.resource_failed(purpose)
             && let Some(error) = error
         {
@@ -592,6 +620,7 @@ impl DockerPlugin {
         };
         let tabs = Tab::ALL.into_iter().map(|tab| {
             let (label, icon) = match tab {
+                Tab::Overview => (self.tr("Vue d'ensemble", "Overview"), Icon::Dashboard),
                 Tab::Containers => (self.tr("Conteneurs", "Containers"), Icon::Container),
                 Tab::Images => ("Images", Icon::Layers),
                 Tab::Volumes => ("Volumes", Icon::Disk),
@@ -614,6 +643,7 @@ impl DockerPlugin {
             page.push(text(error.clone(), TextStyle::Error));
         }
         match self.tab {
+            Tab::Overview => page.extend(self.overview_view()),
             Tab::Containers => page.extend(self.containers_view()),
             Tab::Compose => page.extend(self.stacks_view()),
             _ => page.extend(self.resources_view()),
@@ -667,6 +697,8 @@ impl Plugin for DockerPlugin {
             }
             Event::Open { .. } => {
                 if self.host.is_some() && self.waiting.is_empty() {
+                    // La page revient à l'écran : un suivi coupé entre-temps repart.
+                    self.renew_overview();
                     self.refresh()
                 } else {
                     Vec::new()
@@ -735,6 +767,11 @@ impl Plugin for DockerPlugin {
             Event::StackSaved { id, version, .. } => self.stack_saved(&id, version),
             Event::StackConflict { id, .. } => self.stack_conflict(&id),
             Event::DockerData { id, data } => {
+                match self.events_data(&id, &data) {
+                    Some((requests, true)) => return self.respond(requests),
+                    Some((requests, false)) => return quiet(requests),
+                    None => {}
+                }
                 match self.pull_data(&id, &data) {
                     Some(true) => return self.respond(Vec::new()),
                     Some(false) => return quiet(Vec::new()),
@@ -751,6 +788,9 @@ impl Plugin for DockerPlugin {
                 Vec::new()
             }
             Event::DockerEnd { id, error } => {
+                if self.events_ended(&id, error.as_deref()) {
+                    return self.respond(Vec::new());
+                }
                 let pulled = self
                     .pull_ended(&id, error.as_deref())
                     .or_else(|| self.deploy_pull_ended(&id, error.as_deref()))
@@ -997,6 +1037,7 @@ mod tests {
     use sshrust_plugin_sdk::api::HostInfo;
 
     fn init(plugin: &mut DockerPlugin, hosts: Vec<u64>) -> Response {
+        plugin.tab = Tab::Containers;
         plugin.handle(Event::Init {
             api: "0.2".into(),
             lang: "fr".into(),

@@ -101,6 +101,26 @@ impl Clock {
     }
 }
 
+impl Clock {
+    /// « 14:32:08 » le jour même, « 25/12 14:32 » avant.
+    pub fn moment(&self, time: i64, english: bool) -> String {
+        let local = time + self.offset;
+        let day = local.div_euclid(86_400);
+        let seconds = local.rem_euclid(86_400);
+        let (hour, minute) = (seconds / 3600, seconds / 60 % 60);
+        // L'heure du serveur a été lue avant : un événement plus récent est « aujourd'hui ».
+        if day >= (self.now + self.offset).div_euclid(86_400) {
+            return format!("{hour:02}:{minute:02}:{:02}", seconds % 60);
+        }
+        let (_, month, day) = civil(day);
+        if english {
+            format!("{month:02}-{day:02} {hour:02}:{minute:02}")
+        } else {
+            format!("{day:02}/{month:02} {hour:02}:{minute:02}")
+        }
+    }
+}
+
 fn age(seconds: i64, english: bool) -> String {
     let (count, fr, en) = match seconds.max(0) {
         s if s < 60 => {

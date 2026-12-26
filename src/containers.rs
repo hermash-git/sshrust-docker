@@ -276,6 +276,17 @@ impl List {
         self.live.pending.clear();
     }
 
+    /// La liste s'ouvrira sur ces conteneurs, sans la recherche précédente.
+    pub(crate) fn show_problems(&mut self) {
+        self.search.clear();
+        self.filter = Filter::Problems;
+    }
+
+    pub(crate) fn show_stopped(&mut self) {
+        self.search.clear();
+        self.filter = Filter::Stopped;
+    }
+
     pub(crate) fn is_live(&self) -> bool {
         self.live.on
     }
@@ -319,7 +330,7 @@ fn french_duration(text: &str) -> String {
 }
 
 impl DockerPlugin {
-    fn container(&self, id: &str) -> Option<&Container> {
+    pub(crate) fn container(&self, id: &str) -> Option<&Container> {
         self.containers.iter().find(|c| c.id == id)
     }
 
@@ -597,6 +608,9 @@ impl DockerPlugin {
         }
         let finished = self.list.live.pending.is_empty();
         if finished {
+            if self.tab == Tab::Overview {
+                self.overview_round();
+            }
             requests.push(self.next_round());
         }
         (requests, finished)
@@ -636,7 +650,13 @@ impl DockerPlugin {
         if !self.list.live.on {
             return Vec::new();
         }
-        self.list.live.queue = if self.form.is_some() {
+        self.list.live.queue = if self.tab == Tab::Overview {
+            self.real_containers()
+                .filter(|c| c.state == "running")
+                .take(MAX_ROWS)
+                .map(|c| c.id.clone())
+                .collect()
+        } else if self.form.is_some() {
             VecDeque::new()
         } else if let Some(detail) = &self.detail {
             self.container(&detail.id)
@@ -656,7 +676,8 @@ impl DockerPlugin {
 
     /// Fin de la minuterie : la liste est relue, puis les statistiques.
     pub(crate) fn on_timer(&mut self, id: &str) -> Vec<Request> {
-        if id != TIMER || self.tab != Tab::Containers || !self.list.live.on {
+        let live = matches!(self.tab, Tab::Overview | Tab::Containers) && self.list.live.on;
+        if id != TIMER || !live {
             return Vec::new();
         }
         if self.waiting.contains_key("list") || !self.list.live.pending.is_empty() {
@@ -686,7 +707,7 @@ impl DockerPlugin {
     }
 
     /// « depuis 2 h », « code 1 · il y a 3 j ».
-    fn since(&self, c: &Container) -> String {
+    pub(crate) fn since(&self, c: &Container) -> String {
         if let Some(rest) = c.status.strip_prefix("Up ") {
             let time = rest.split(" (").next().unwrap_or(rest);
             return if self.english {
@@ -1192,7 +1213,10 @@ pub(crate) mod tests {
 
     /// Plugin ouvert, et la réponse à la première liste.
     pub(crate) fn opened(list: &Value) -> (DockerPlugin, Response) {
-        let mut plugin = DockerPlugin::default();
+        let mut plugin = DockerPlugin {
+            tab: Tab::Containers,
+            ..DockerPlugin::default()
+        };
         plugin.handle(Event::Init {
             api: "0.5".into(),
             lang: "fr".into(),

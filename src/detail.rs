@@ -447,11 +447,10 @@ impl Detail {
 
 impl DockerPlugin {
     pub(crate) fn stop_following(&mut self) -> Vec<Request> {
-        self.detail
-            .as_mut()
-            .and_then(|d| d.log.following.take())
-            .map(|id| Request::DockerCancel { id })
+        let log = self.detail.as_mut().and_then(|d| d.log.following.take());
+        log.map(|id| Request::DockerCancel { id })
             .into_iter()
+            .chain(self.stop_events())
             .collect()
     }
 

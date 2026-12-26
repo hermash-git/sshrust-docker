@@ -310,7 +310,7 @@ pub(crate) struct Stacks {
     pub(crate) open: Option<Stack>,
     /// Dernière commande des stacks refermées, peut-être encore en cours.
     runs: Vec<Run>,
-    clock: Option<Clock>,
+    pub(crate) clock: Option<Clock>,
     /// Commandes lancées depuis SSHRUST sur cet hôte, la plus récente d'abord.
     past: Vec<Past>,
     past_asked: bool,
