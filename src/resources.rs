@@ -264,14 +264,18 @@ impl DockerPlugin {
         }
     }
 
-    /// Seulement une ligne de la liste : son nom a été vérifié à la lecture.
-    fn open_resource(&mut self, id: &str) -> Vec<Request> {
-        let known = match self.tab {
+    pub(crate) fn knows_resource(&self, tab: Tab, id: &str) -> bool {
+        match tab {
             Tab::Images => self.images.iter().any(|i| i.id == id),
             Tab::Volumes => self.volumes.iter().any(|v| v.name == id),
-            _ => self.networks.iter().any(|n| n.id == id),
-        };
-        if !known {
+            Tab::Networks => self.networks.iter().any(|n| n.id == id),
+            _ => false,
+        }
+    }
+
+    /// Seulement une ligne de la liste : son nom a été vérifié à la lecture.
+    pub(crate) fn open_resource(&mut self, id: &str) -> Vec<Request> {
+        if !self.knows_resource(self.tab, id) {
             return Vec::new();
         }
         self.res.open = Some(id.to_owned());
@@ -571,10 +575,13 @@ impl DockerPlugin {
             out.extend(detail);
             return out;
         }
+        if self.res.ask.is_some() {
+            // Seule à l'écran : la page garde son défilement, et au-dessus d'une longue liste la
+            // question ne se verrait pas.
+            return out;
+        }
         out.push(self.res_toolbar());
-        if self.res.ask.is_none()
-            && let Some(panel) = self.res.panel
-        {
+        if let Some(panel) = self.res.panel {
             out.push(match (panel, self.tab) {
                 (Panel::New, Tab::Images) => self.pull_panel(),
                 (Panel::New, Tab::Volumes) => self.volume_panel(),
@@ -583,6 +590,7 @@ impl DockerPlugin {
                 (Panel::Clean, Tab::Volumes) => self.clean_volumes_panel(),
                 (Panel::Clean, _) => self.clean_networks_panel(),
             });
+            return out;
         }
         let (grid, shown, total) = match self.tab {
             Tab::Images => self.images_grid(),

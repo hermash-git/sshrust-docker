@@ -840,7 +840,7 @@ impl DockerPlugin {
             action(
                 "close",
                 Icon::Back,
-                self.tr("Retour à la liste", "Back to the list"),
+                self.tr("Retour", "Back"),
                 ButtonStyle::Secondary,
                 true,
             ),
@@ -1052,10 +1052,15 @@ impl DockerPlugin {
             ),
             tile(
                 self.tr("Mémoire", "Memory"),
-                sample.map(|s| size(s.memory)),
+                sample.and_then(|s| s.memory).map(size),
                 sample.map(|s| &s.memory_curve),
                 Tone::Success,
                 sample.map_or_else(String::new, |s| {
+                    if s.memory.is_none() {
+                        return self
+                            .tr("non mesurée par ce serveur", "not measured by this server")
+                            .into();
+                    }
                     format!(
                         "{} % {} {}",
                         s.memory_percent(),

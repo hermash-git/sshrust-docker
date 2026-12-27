@@ -144,7 +144,8 @@ pub struct Sample {
     last: Option<(u64, u64)>,
     /// Dixièmes de pour cent, comme `docker stats` (100 % = un cœur).
     pub cpu: Vec<u32>,
-    pub memory: u64,
+    /// Absente si le noyau du serveur ne la compte pas (Raspberry Pi OS par défaut).
+    pub memory: Option<u64>,
     pub limit: u64,
     /// Mémoire en pour cent de la limite, comme `cpu` au fil des relevés.
     pub memory_curve: Vec<u32>,
@@ -178,9 +179,15 @@ impl Sample {
             .as_u64()
             .or(memory["stats"]["total_inactive_file"].as_u64())
             .unwrap_or(0);
-        self.memory = memory["usage"].as_u64().unwrap_or(0).saturating_sub(cache);
+        // Un conteneur en marche n'occupe jamais zéro octet.
+        self.memory = memory["usage"]
+            .as_u64()
+            .filter(|used| *used > 0)
+            .map(|used| used.saturating_sub(cache));
         self.limit = memory["limit"].as_u64().unwrap_or(0);
-        self.memory_curve.push(u32::from(self.memory_percent()));
+        if self.memory.is_some() {
+            self.memory_curve.push(u32::from(self.memory_percent()));
+        }
         let extra = self.memory_curve.len().saturating_sub(HISTORY);
         self.memory_curve.drain(..extra);
         let bytes = |v: &Value| v.as_u64().unwrap_or(0);
@@ -202,7 +209,9 @@ impl Sample {
     }
 
     pub(crate) fn memory_percent(&self) -> u8 {
-        (self.memory.saturating_mul(100))
+        self.memory
+            .unwrap_or(0)
+            .saturating_mul(100)
             .checked_div(self.limit)
             .unwrap_or(0)
             .min(100) as u8
@@ -737,10 +746,12 @@ impl DockerPlugin {
     }
 
     pub(crate) fn list_view(&self) -> Vec<View> {
-        let mut out = vec![self.toolbar()];
         if let Some((verb, ids)) = &self.list.ask {
-            out.push(self.ask_view(*verb, ids));
-        } else if !self.list.checked.is_empty() {
+            // Seule à l'écran : au-dessus d'une longue liste déjà défilée, elle ne se verrait pas.
+            return vec![self.ask_view(*verb, ids)];
+        }
+        let mut out = vec![self.toolbar()];
+        if !self.list.checked.is_empty() {
             out.push(self.bulk_view());
         }
         if self.containers.is_empty() {
@@ -1053,12 +1064,12 @@ impl DockerPlugin {
             },
             None => caption("—"),
         };
-        let memory = match sample {
-            Some(sample) => {
+        let memory = match sample.and_then(|s| Some((s, s.memory?))) {
+            Some((sample, used)) => {
                 let percent = sample.memory_percent();
                 View::Lines {
                     children: vec![
-                        caption(size(sample.memory)),
+                        caption(size(used)),
                         View::Meter {
                             value: percent,
                             tone: match percent {

@@ -5,7 +5,7 @@
 //! stack. Chaque enregistrement porte l'empreinte du fichier lu : s'il a changé sur le serveur,
 //! rien n'est écrit et l'utilisateur choisit.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use sshrust_plugin_sdk::api::{
     ButtonStyle, ComposeAction, ComposeDraft, ComposeOption, EditorMark, GridColumn, GridRow, Icon,
@@ -18,7 +18,10 @@ use serde_json::Value;
 use crate::detail::Log;
 use crate::history::{self, Clock, Past};
 use crate::lint::{self, Fix, Problem};
-use crate::{Container, DockerPlugin, Project, Tab, action, caption, is_safe_name, short, status};
+use crate::{
+    Container, DockerPlugin, Project, Tab, action, caption, config_paths, is_safe_name, short,
+    status,
+};
 
 /// Problèmes et variables affichés au plus.
 const MAX_SHOWN: usize = 20;
@@ -32,9 +35,12 @@ const MAX_DIFF: usize = 60;
 /// Commandes finies dont la sortie est gardée en mémoire (une par stack).
 const MAX_RUNS: usize = 12;
 /// Lancements passés montrés pour une stack.
-const MAX_PAST_SHOWN: usize = 10;
+const MAX_PAST_SHOWN: usize = 100;
 /// Paires de lignes comparées au plus pour les trouver (calcul compté par SSHRUST).
 const MAX_COMPARED: usize = 250_000;
+
+/// Réponse de SSHRUST : le dossier du fichier n'existe pas ici.
+const MISSING: &str = "no such folder on this server";
 
 const OPTIONS: [(ComposeOption, &str); 4] = [
     (ComposeOption::PullAlways, "--pull always"),
@@ -211,6 +217,11 @@ enum Verdict {
 #[derive(Debug)]
 pub(crate) struct Stack {
     project: Project,
+    /// Autres fichiers notés par Docker sur des conteneurs plus anciens, à essayer si les
+    /// derniers sont introuvables.
+    older: Vec<Vec<String>>,
+    /// Fichiers cherchés sans succès.
+    lost: Vec<String>,
     files: Vec<File>,
     pane: Pane,
     services: Option<Vec<Container>>,
@@ -314,9 +325,23 @@ pub(crate) struct Stacks {
     /// Commandes lancées depuis SSHRUST sur cet hôte, la plus récente d'abord.
     past: Vec<Past>,
     past_asked: bool,
+    /// Réponse arrivée : la liste peut être complétée sans rien écraser.
+    past_read: bool,
 }
 
 impl Stacks {
+    pub(crate) fn open_name(&self) -> Option<&str> {
+        self.open.as_ref().map(|s| s.project.name.as_str())
+    }
+
+    /// Une commande de cette stack n'est pas encore notée avec sa date.
+    fn undated(&self, project: &str) -> bool {
+        let open = self.open.as_ref().and_then(|s| s.run.as_ref());
+        open.into_iter()
+            .chain(&self.runs)
+            .any(|r| r.project == project && r.time.is_none())
+    }
+
     fn run(&mut self, id: &str) -> Option<&mut Run> {
         let open = self.open.as_mut().and_then(|s| s.run.as_mut());
         open.into_iter()
@@ -326,7 +351,7 @@ impl Stacks {
 }
 
 impl DockerPlugin {
-    fn stack_dirty(&self) -> bool {
+    pub(crate) fn stack_dirty(&self) -> bool {
         self.stacks.open.as_ref().is_some_and(Stack::dirty)
     }
 
@@ -348,10 +373,33 @@ impl DockerPlugin {
         }
     }
 
-    fn open_stack(&mut self, name: &str) -> Vec<Request> {
-        let Some(project) = self.projects.iter().find(|p| p.name == name).cloned() else {
-            return Vec::new();
-        };
+    /// Fichiers du dernier déploiement d'abord. Quand un outil change l'emplacement d'une stack,
+    /// les conteneurs qu'il n'a pas recréés gardent l'ancien : `compose ls` donne alors les deux
+    /// à la suite, comme si la stack avait deux fichiers.
+    fn file_sets(&self, project: &Project) -> Vec<Vec<String>> {
+        let mut mine: Vec<&Container> = self
+            .containers
+            .iter()
+            .filter(|c| c.project == project.name && !c.config_files.is_empty())
+            .collect();
+        mine.sort_by_key(|c| std::cmp::Reverse(c.created));
+        let mut sets: Vec<Vec<String>> = Vec::new();
+        for container in mine {
+            let set = config_paths(&container.config_files);
+            // SSHRUST n'ouvre que les fichiers donnés par `compose ls`.
+            let known = set.iter().all(|f| project.files.contains(f));
+            if !set.is_empty() && known && !sets.contains(&set) {
+                sets.push(set);
+            }
+        }
+        if sets.is_empty() {
+            sets.push(project.files.clone());
+        }
+        sets
+    }
+
+    /// Fichiers à ouvrir pour ce projet : les compose, puis le `.env` de leur dossier.
+    fn stack_files(&mut self, project: &Project) -> Vec<File> {
         let mut files = Vec::new();
         if self.can(Permission::DockerFiles) {
             // SSHRUST n'ouvre que ces noms.
@@ -367,6 +415,16 @@ impl DockerPlugin {
                 files.push(File::new(path, self.seq));
             }
         }
+        files
+    }
+
+    pub(crate) fn open_stack(&mut self, name: &str) -> Vec<Request> {
+        let Some(mut project) = self.projects.iter().find(|p| p.name == name).cloned() else {
+            return Vec::new();
+        };
+        let mut older = self.file_sets(&project);
+        project.files = older.remove(0);
+        let files = self.stack_files(&project);
         let count = files.len();
         self.put_away();
         let runs = &mut self.stacks.runs;
@@ -379,6 +437,8 @@ impl DockerPlugin {
                 Pane::Services
             },
             project,
+            older,
+            lost: Vec::new(),
             files,
             services: None,
             options: Vec::new(),
@@ -394,15 +454,43 @@ impl DockerPlugin {
         self.error = None;
         self.notice = None;
         let mut requests = self.refresh_stack();
-        if let Some(host) = self.host
-            && self.can(Permission::Storage)
-            && !std::mem::replace(&mut self.stacks.past_asked, true)
-        {
-            requests.push(Request::StorageGet {
-                key: format!("runs:{host}"),
-            });
-        }
+        requests.extend(self.ask_past());
         requests
+    }
+
+    /// Déploiements déjà retenus pour cet hôte, demandés une fois.
+    pub(crate) fn ask_past(&mut self) -> Option<Request> {
+        let host = self.host.filter(|_| self.can(Permission::Storage))?;
+        if std::mem::replace(&mut self.stacks.past_asked, true) {
+            return None;
+        }
+        Some(Request::StorageGet {
+            key: format!("runs:{host}"),
+        })
+    }
+
+    /// Retient les déploiements faits par un autre outil : Docker n'en garde pas la liste, mais
+    /// leurs conteneurs sont neufs. Regarde `found`, sinon la liste des conteneurs.
+    pub(crate) fn note_deployments(&mut self, found: Option<&[Container]>) -> Option<Request> {
+        let host = self.host.filter(|_| self.stacks.past_read)?;
+        let mut newest: BTreeMap<&str, i64> = BTreeMap::new();
+        for container in found.unwrap_or(&self.containers) {
+            if !container.project.is_empty() && container.created > 0 {
+                let last = newest.entry(&container.project).or_default();
+                *last = container.created.max(*last);
+            }
+        }
+        let mut changed = false;
+        for (project, time) in newest {
+            // Lancé d'ici : sera noté à sa fin, avec son résultat.
+            if !self.stacks.undated(project) {
+                changed |= history::see(&mut self.stacks.past, project, time);
+            }
+        }
+        changed.then(|| Request::StorageSet {
+            key: format!("runs:{host}"),
+            value: Some(history::save(&self.stacks.past)),
+        })
     }
 
     /// Referme la stack ; la sortie de sa dernière commande est gardée.
@@ -417,6 +505,7 @@ impl DockerPlugin {
         if self.host.is_some_and(|h| key == format!("runs:{h}")) {
             // Une commande finie pendant la lecture est plus récente que tout le reste.
             self.stacks.past.extend(history::load(value.unwrap_or("")));
+            self.stacks.past_read = true;
         }
     }
 
@@ -437,6 +526,7 @@ impl DockerPlugin {
                 action: run.action,
                 ok: run.end == End::Done,
                 time: clock.now,
+                seen: false,
             };
             history::add(&mut stacks.past, past);
             new = true;
@@ -667,9 +757,9 @@ impl DockerPlugin {
                 "File reserved to root: SSHRUST needs the sudo password to open it. Click Refresh to give it.",
             ),
             (
-                "no such folder on this server",
-                "Ce fichier n’est pas sur ce serveur. La stack a sans doute été créée par un outil qui garde ses fichiers sur une autre machine : modifiez-la et déployez-la depuis cet outil. « Redémarrer » et « Arrêter » marchent ici.",
-                "This file is not on this server. The stack was probably made by a tool that keeps its files on another machine: change and deploy it from that tool. \u{201c}Restart\u{201d} and \u{201c}Stop\u{201d} work here.",
+                MISSING,
+                "Ce fichier n’est pas sur ce serveur, ni dans les dossiers montés par ses conteneurs. L’outil qui a créé la stack (Dockhand…) tourne sans doute sur une autre machine, ou a déplacé le fichier depuis : modifiez-la et déployez-la depuis cet outil. « Redémarrer » et « Arrêter » marchent ici.",
+                "This file is not on this server, nor in the folders mounted by its containers. The tool that made the stack (Dockhand…) probably runs on another machine, or has moved the file since: change and deploy it from that tool. \u{201c}Restart\u{201d} and \u{201c}Stop\u{201d} work here.",
             ),
             (
                 "several containers have a file at this path",
@@ -796,37 +886,57 @@ impl DockerPlugin {
         self.read_file(index).into_iter().collect()
     }
 
-    /// Demande de la stack finie sur une erreur ; `false` = pas pour elle.
-    pub(crate) fn stack_ended(&mut self, id: &str, error: &str) -> bool {
+    /// Les fichiers du dernier déploiement ne sont pas sur ce serveur : ceux d'avant, s'il y en a.
+    fn try_older(&mut self) -> Option<Vec<Request>> {
+        let stack = self.stacks.open.as_mut()?;
+        if stack.older.is_empty() || stack.dirty() || stack.busy() {
+            return None;
+        }
+        let set = stack.older.remove(0);
+        let lost = std::mem::replace(&mut stack.project.files, set);
+        stack.lost.extend(lost);
+        let project = stack.project.clone();
+        let files = self.stack_files(&project);
+        let stack = self.stacks.open.as_mut()?;
+        stack.problems = vec![Vec::new(); files.len()];
+        stack.files = files;
+        if matches!(stack.pane, Pane::File(_)) {
+            stack.pane = Pane::File(0);
+        }
+        let count = stack.files.len();
+        Some((0..count).filter_map(|i| self.read_file(i)).collect())
+    }
+
+    /// Demande de la stack finie sur une erreur ; `None` = pas pour elle.
+    pub(crate) fn stack_ended(&mut self, id: &str, error: &str) -> Option<Vec<Request>> {
         let reason = self.file_error(error);
         if let Some(run) = self.stacks.run(id) {
             run.end = End::Failed(reason);
-            return true;
+            return Some(Vec::new());
         }
-        let Some(stack) = &mut self.stacks.open else {
-            return false;
-        };
+        let stack = self.stacks.open.as_mut()?;
         if matches!(&stack.verdict, Verdict::Running(running) if running == id) {
             stack.verdict = Verdict::None;
             stack.steps.clear();
             self.error = Some(reason);
-            return true;
+            return Some(Vec::new());
         }
-        let Some(file) = stack
+        let file = stack
             .files
             .iter_mut()
-            .find(|f| f.waiting.as_deref() == Some(id))
-        else {
-            return false;
-        };
+            .find(|f| f.waiting.as_deref() == Some(id))?;
         file.waiting = None;
         stack.steps.clear();
         if file.saving.take().is_some() || file.dirty() {
             self.error = Some(format!("{} : {reason}", file.name()));
         } else {
+            let missing = !file.env && error.contains(MISSING);
             file.state = FileState::Failed(reason);
+            if missing && let Some(requests) = self.try_older() {
+                return Some(requests);
+            }
         }
-        true
+        Some(Vec::new())
     }
 
     /// Sortie d'une commande suivie ; `None` = pas pour une stack, sinon « à redessiner ».
@@ -1360,7 +1470,7 @@ impl DockerPlugin {
                 action(
                     "stack-close",
                     Icon::Back,
-                    self.tr("Toutes les stacks", "All stacks"),
+                    self.tr("Retour", "Back"),
                     ButtonStyle::Secondary,
                     true,
                 ),
@@ -1377,7 +1487,25 @@ impl DockerPlugin {
             out.push(self.blank_view(stack));
         }
         out.push(self.manage_view(stack, busy));
-        if stack.files.is_empty() {
+        if stack.files.is_empty() && self.can(Permission::DockerFiles) {
+            let listed: String = stack.project.listed.chars().take(300).collect();
+            out.push(View::Notice {
+                tone: Tone::Info,
+                children: vec![
+                    text(
+                        self.tr(
+                            "Docker ne donne pas l’emplacement du fichier compose de cette stack : elle a été lancée sans fichier gardé sur ce serveur, ou depuis un autre ordinateur. Elle se pilote ici, mais ne s’y modifie pas. Ce que Docker a noté :",
+                            "Docker does not tell where the compose file of this stack is: it was started without a file kept on this server, or from another computer. It can be driven here, not changed. What Docker noted:",
+                        ),
+                        TextStyle::Body,
+                    ),
+                    text(
+                        if listed.trim().is_empty() { "—".into() } else { listed },
+                        TextStyle::MonoCaption,
+                    ),
+                ],
+            });
+        } else if stack.files.is_empty() {
             out.push(View::Notice {
                 tone: Tone::Info,
                 children: vec![text(
@@ -1584,7 +1712,15 @@ impl DockerPlugin {
                     children: vec![
                         text(reason.clone(), TextStyle::Body),
                         text(file.path.clone(), TextStyle::MonoCaption),
-                    ],
+                    ]
+                    .into_iter()
+                    .chain(
+                        stack
+                            .lost
+                            .iter()
+                            .map(|path| text(path.clone(), TextStyle::MonoCaption)),
+                    )
+                    .collect(),
                 };
             }
             FileState::Absent => {
@@ -1979,8 +2115,8 @@ impl DockerPlugin {
         if let Some(run) = &stack.run {
             main.push(self.run_view(run));
         }
-        main.push(self.deployed_view(stack));
         main.extend(self.past_view(stack));
+        main.push(self.deployed_view(stack));
         View::Split {
             main,
             side: vec![self.options_view(stack)],
@@ -2064,8 +2200,8 @@ impl DockerPlugin {
                 TextStyle::Body,
             ),
             caption(self.tr(
-                "Docker ne garde ni la liste ni la sortie des déploiements faits par un autre outil : il ne reste que la date de création des conteneurs. Un déploiement qui n’a rien changé n’y apparaît pas.",
-                "Docker keeps neither the list nor the output of deployments made by another tool: only the creation date of the containers is left. A deployment that changed nothing does not show here.",
+                "Un déploiement qui n’a rien changé ne crée pas de conteneur : il n’apparaît pas ici.",
+                "A deployment that changed nothing creates no container: it does not show here.",
             )),
             View::Grid {
                 id: "services".into(),
@@ -2095,7 +2231,9 @@ impl DockerPlugin {
                     ComposeAction::Restart => self.tr("Redémarrage", "Restart"),
                     _ => self.tr("Téléchargement des images", "Image pull"),
                 };
-                let (label, tone) = if p.ok {
+                let (label, tone) = if p.seen {
+                    (self.tr("Autre outil", "Another tool"), Tone::Info)
+                } else if p.ok {
                     (self.tr("Réussi", "Succeeded"), Tone::Success)
                 } else {
                     (self.tr("Échec", "Failed"), Tone::Error)
@@ -2109,10 +2247,11 @@ impl DockerPlugin {
         if rows.is_empty() {
             return None;
         }
-        let mut children = vec![text(
-            self.tr("Lancés depuis SSHRUST", "Run from SSHRUST"),
-            TextStyle::Strong,
-        )];
+        let mut children = vec![text(self.tr("Historique", "History"), TextStyle::Strong)];
+        children.push(caption(self.tr(
+            "Les commandes lancées d’ici, et les déploiements d’un autre outil reconnus à leurs conteneurs neufs. Docker ne garde pas les plus anciens ; plusieurs faits entre deux ouvertures du plugin ne comptent que pour un.",
+            "The commands run from here, and the deployments of another tool, recognised by their new containers. Docker does not keep the older ones; several made between two openings of the plugin count as one.",
+        )));
         children.extend(rows);
         Some(card(children))
     }
@@ -2647,9 +2786,123 @@ mod tests {
                 "stack file: no such folder on this server",
             );
         }
-        assert!(page(&mut plugin).contains("Ce fichier n’est pas sur ce serveur."));
+        assert!(page(&mut plugin).contains("Ce fichier n’est pas sur ce serveur,"));
         click(&mut plugin, "stack-restart");
         assert!(page(&mut plugin).contains("docker compose -p web restart"));
+    }
+
+    /// Stack `web` notée par Docker avec deux emplacements : l'ancien d'abord, le conteneur le
+    /// plus récent porte le nouveau.
+    fn moved() -> (DockerPlugin, Response) {
+        const TWO: &str = r#"[{"Name":"web","Status":"running(2)","ConfigFiles":"/old/web/compose.yaml,/new/web/compose.yaml"}]"#;
+        let (mut plugin, _) = plugin(true);
+        plugin.projects_read(crate::projects(&serde_json::from_str(TWO).unwrap()));
+        let container = |id: &str, created: i64, file: &str| {
+            serde_json::json!({"Id": id, "Names": [format!("/{id}")], "State": "running", "Created": created,
+                "Labels": {"com.docker.compose.project": "web", "com.docker.compose.project.config_files": file}})
+        };
+        plugin.containers = crate::containers(&serde_json::json!([
+            container("a1", 100, "/old/web/compose.yaml"),
+            container("b2", 200, "/new/web/compose.yaml"),
+        ]));
+        let row = "web".into();
+        let id = "stacks".into();
+        let response = ui(&mut plugin, UiEvent::Row { id, row });
+        (plugin, response)
+    }
+
+    #[test]
+    fn a_moved_stack_opens_the_files_of_its_last_deployment() {
+        let (mut plugin, response) = moved();
+        let paths: Vec<String> = reads(&response).into_iter().map(|r| r.1).collect();
+        assert_eq!(paths, ["/new/web/compose.yaml", "/new/web/.env"]);
+        for (id, _) in reads(&response) {
+            file(&mut plugin, &id, Some(COMPOSE), "v1");
+        }
+        let check = click(&mut plugin, "stack-deploy");
+        let up = output(&mut plugin, &compose_id(&check), 0, "", "");
+        assert!(
+            up.requests
+                .iter()
+                .any(|r| matches!(r, Request::DockerCompose { files, .. }
+            if *files == ["/new/web/compose.yaml"]))
+        );
+    }
+
+    #[test]
+    fn files_not_found_fall_back_to_the_older_place() {
+        const LOST: &str = "stack file: no such folder on this server";
+        let (mut plugin, response) = moved();
+        let again = end(&mut plugin, &reads(&response)[0].0, LOST);
+        let found = reads(&again);
+        assert_eq!(found[0].1, "/old/web/compose.yaml");
+        // Réponse en retard pour l'ancien .env : elle n'est plus attendue.
+        end(&mut plugin, &reads(&response)[1].0, LOST);
+        assert!(reads(&end(&mut plugin, &found[0].0, LOST)).is_empty());
+        let shown = page(&mut plugin);
+        assert!(shown.contains("/new/web/compose.yaml") && shown.contains("/old/web/compose.yaml"));
+    }
+
+    #[test]
+    fn a_stack_without_a_usable_path_does_not_blame_the_permission() {
+        const PIPED: &str =
+            r#"[{"Name":"web","Status":"running(1)","ConfigFiles":"C:\\jeux\\compose.yml"}]"#;
+        let (mut plugin, _) = plugin(true);
+        plugin.projects_read(crate::projects(&serde_json::from_str(PIPED).unwrap()));
+        let row = "web".into();
+        let id = "stacks".into();
+        ui(&mut plugin, UiEvent::Row { id, row });
+        let shown = page(&mut plugin);
+        assert!(shown.contains("Docker ne donne pas l’emplacement") && shown.contains("jeux"));
+        assert!(!shown.contains("carte Docker"));
+    }
+
+    #[test]
+    fn back_from_a_service_returns_to_the_stack_and_its_unsaved_text() {
+        let mut plugin = opened();
+        write_in_editor(&mut plugin, "services: {}\n");
+        let list = serde_json::json!([{"Id": "a1", "Names": ["/a1"], "State": "running",
+            "Labels": {"com.docker.compose.project": "web"}}]);
+        plugin.services_read(crate::containers(&list));
+        let (id, row) = ("services".into(), "a1".into());
+        ui(&mut plugin, UiEvent::Row { id, row });
+        assert!(plugin.tab == Tab::Containers && plugin.detail.is_some());
+        click(&mut plugin, "close");
+        assert_eq!(plugin.tab, Tab::Compose);
+        let stack = plugin.stacks.open.as_ref().unwrap();
+        assert!(stack.dirty() && stack.files[0].text == "services: {}\n");
+    }
+
+    #[test]
+    fn deployments_of_another_tool_are_remembered() {
+        let (mut plugin, _) = plugin(true);
+        let web = |created: i64| {
+            crate::containers(
+                &serde_json::json!([{"Id": "a1", "Names": ["/a1"], "Created": created,
+                "Labels": {"com.docker.compose.project": "web"}}]),
+            )
+        };
+        assert!(
+            plugin.note_deployments(Some(&web(1000))).is_none(),
+            "liste pas encore lue"
+        );
+        plugin.history_read("runs:4", None);
+        assert!(plugin.note_deployments(Some(&web(1000))).is_some());
+        assert!(
+            plugin.note_deployments(Some(&web(1000))).is_none(),
+            "déjà noté"
+        );
+        assert!(
+            plugin.note_deployments(Some(&web(1100))).is_some(),
+            "même déploiement"
+        );
+        assert!(plugin.note_deployments(Some(&web(9000))).is_some());
+        let times: Vec<i64> = plugin.stacks.past.iter().map(|p| p.time).collect();
+        assert_eq!(times, [9000, 1100]);
+        assert_eq!(
+            history::load(&history::save(&plugin.stacks.past)),
+            plugin.stacks.past
+        );
     }
 
     #[test]

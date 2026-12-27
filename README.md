@@ -14,11 +14,12 @@ Nothing is installed on the server; SSHRUST reaches `/var/run/docker.sock` over 
 - Volumes: size, who uses them, create, browse in read-only (through a small temporary container, removed when you close).
 - Networks: subnet, connected containers and their address, create.
 - Clean up images, build cache, volumes and networks: the estimated size before, the exact names to confirm, the space freed after.
-- Stacks (compose projects): start, restart, pull, `down` (confirmed), containers of the stack, options and live output of a deployment, commands already run from SSHRUST and creation date of each container.
+- Stacks (compose projects): start, restart, pull, `down` (confirmed), containers of the stack, options and live output of a deployment, history of the deployments (also those of another tool, seen while the plugin is open or at its next opening) and creation date of each container.
 - Compose files and `.env` edited in place, also for a stack made by a tool in a container (Dockhand, Portainer…) as long as its files are on the same server: line numbers, colours, undo; undefined networks and volumes, sensitive ports open to everyone, missing variables… found while typing, with a correction when it is safe; Docker checks the file before it is saved and deployed. `.env` values hidden until you ask. A file changed on the server is never overwritten without showing you the differences.
 - "Shell" in a running container: SSHRUST asks you, then opens a terminal tab with `docker exec -it`.
 - Without the forwarded socket, the same through `docker system dial-stdio`, and `sudo` after a SSHRUST window.
 - Host chosen among the hosts where you ticked Docker in the plugin card; the last one is remembered.
+- Memory of containers shows as not measured when the kernel of the server does not count it (default of a Raspberry Pi): add `cgroup_enable=memory cgroup_memory=1` to the line of `/boot/firmware/cmdline.txt`, then restart it.
 
 Permissions: `docker` (given host by host; Docker access is root access on that server),
 `docker.files` (compose files and `.env` of the stacks, on the same hosts), `hosts.read` (host names, never a secret), `storage` (the remembered host).

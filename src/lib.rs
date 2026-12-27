@@ -13,6 +13,7 @@ mod form;
 mod history;
 mod images;
 mod lint;
+mod nav;
 mod networks;
 mod overview;
 mod pull;
@@ -85,6 +86,8 @@ pub struct Container {
     /// Volumes montés, puis réseaux avec son adresse.
     pub volumes: Vec<String>,
     pub networks: Vec<(String, String)>,
+    /// Fichiers compose de son dernier déploiement (étiquette posée par compose).
+    pub config_files: String,
     /// Conteneur temporaire de « Parcourir ».
     pub helper: bool,
 }
@@ -96,6 +99,8 @@ pub struct Project {
     pub status: String,
     /// Fichiers compose (chemins absolus seulement).
     pub files: Vec<String>,
+    /// Ce que Docker en dit, tel quel.
+    pub listed: String,
 }
 
 #[derive(Debug, Default)]
@@ -138,6 +143,8 @@ pub struct DockerPlugin {
     pending_inspect: Value,
     /// Création ou remplacement en cours, ou son échec encore affiché.
     deploy: Option<Deploy>,
+    /// Pages visitées, la dernière à la fin.
+    trail: Vec<nav::Page>,
     /// Requête en cours par usage : une réponse plus ancienne est ignorée.
     waiting: BTreeMap<&'static str, String>,
     seq: u64,
@@ -287,6 +294,7 @@ impl DockerPlugin {
         self.overview = overview::Overview::default();
         self.projects.clear();
         self.stacks = stacks::Stacks::default();
+        self.trail.clear();
         self.detail = None;
         self.form = None;
         self.waiting.clear();
@@ -346,6 +354,16 @@ impl DockerPlugin {
     }
 
     fn on_ui(&mut self, event: UiEvent) -> Vec<Request> {
+        let (from, host, back) = (self.current_page(), self.host, nav::is_back(&event));
+        let mut requests = self.on_gesture(event);
+        // Les pages d'un autre hôte sont oubliées.
+        if self.host == host {
+            requests.extend(self.moved(from, back));
+        }
+        requests
+    }
+
+    fn on_gesture(&mut self, event: UiEvent) -> Vec<Request> {
         if self.tab == Tab::Containers {
             if self.form_ui(&event) {
                 return Vec::new();
@@ -488,6 +506,8 @@ impl DockerPlugin {
                             detail.known = Some(found.clone());
                         }
                         let mut requests = self.list_read();
+                        requests.extend(self.ask_past());
+                        requests.extend(self.note_deployments(None));
                         if changed {
                             requests.extend(self.refresh_detail());
                         }
@@ -501,8 +521,10 @@ impl DockerPlugin {
                 Vec::new()
             }
             "stack-services" => {
-                self.services_read(containers(&json));
-                Vec::new()
+                let found = containers(&json);
+                let noted = self.note_deployments(Some(&found));
+                self.services_read(found);
+                noted.into_iter().collect()
             }
             "info" => self.clock_read(&json).into_iter().collect(),
             "machine" => self.machine_read(&json),
@@ -805,8 +827,8 @@ impl Plugin for DockerPlugin {
                 if let Some(requests) = self.tab_reply(&id, Err(reason)) {
                     return self.respond(requests);
                 }
-                if self.stack_ended(&id, reason) {
-                    return self.respond(Vec::new());
+                if let Some(requests) = self.stack_ended(&id, reason) {
+                    return self.respond(requests);
                 }
                 match self.list_reply(&id, Err(reason)) {
                     Some((requests, false)) => return quiet(requests),
@@ -886,6 +908,17 @@ pub fn is_container_ref(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
 }
 
+/// Chemins absolus d'une liste de fichiers compose séparés par des virgules.
+pub fn config_paths(listed: &str) -> Vec<String> {
+    listed
+        .split(',')
+        .map(str::trim)
+        .filter(|f| f.starts_with('/') && !f.chars().any(char::is_control))
+        .map(str::to_owned)
+        .take(8)
+        .collect()
+}
+
 /// Projets de `docker compose ls --format json` (`Name`, `Status`, `ConfigFiles` séparés
 /// par des virgules) ; noms invalides et chemins non absolus écartés.
 pub fn projects(json: &Value) -> Vec<Project> {
@@ -897,19 +930,12 @@ pub fn projects(json: &Value) -> Vec<Project> {
             if !is_project_name(&name) {
                 return None;
             }
-            let files = p["ConfigFiles"]
-                .as_str()
-                .unwrap_or_default()
-                .split(',')
-                .map(str::trim)
-                .filter(|f| f.starts_with('/') && !f.chars().any(char::is_control))
-                .map(str::to_owned)
-                .take(8)
-                .collect();
+            let listed = p["ConfigFiles"].as_str().unwrap_or_default();
             Some(Project {
                 name,
                 status: p["Status"].as_str().unwrap_or_default().to_owned(),
-                files,
+                files: config_paths(listed),
+                listed: listed.to_owned(),
             })
         })
         .collect()
@@ -1009,6 +1035,10 @@ pub fn containers(json: &Value) -> Vec<Container> {
                         (name.clone(), ip.to_owned())
                     })
                     .collect(),
+                config_files: c["Labels"]["com.docker.compose.project.config_files"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
                 helper: c["Labels"].get(browse::LABEL).is_some(),
             })
         })

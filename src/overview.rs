@@ -265,7 +265,8 @@ pub(crate) struct Overview {
     /// Processeur et mémoire de tous les conteneurs, en dixièmes de pour cent du serveur.
     cpu: Vec<u32>,
     memory: Vec<u32>,
-    by_cpu: bool,
+    /// Classement choisi ; sinon la mémoire, ou le processeur si elle n'est pas mesurée.
+    by_cpu: Option<bool>,
     /// Le plus récent d'abord.
     events: VecDeque<Entry>,
     /// Activité d'un suivi précédent : gardée à l'écran jusqu'au premier événement du nouveau,
@@ -469,7 +470,7 @@ impl DockerPlugin {
         let Some(machine) = self.overview.machine else {
             return;
         };
-        let (mut cpu, mut memory, mut ready) = (0u64, 0u64, false);
+        let (mut cpu, mut memory, mut ready) = (0u64, None, false);
         for sample in self
             .real_containers()
             .filter_map(|c| self.list.sample(&c.id))
@@ -478,14 +479,27 @@ impl DockerPlugin {
                 cpu += u64::from(*last);
                 ready = true;
             }
-            memory += sample.memory;
+            if let Some(used) = sample.memory {
+                *memory.get_or_insert(0) += used;
+            }
         }
         // Le processeur ne se connaît qu'au deuxième relevé.
         if ready {
             // 1 000 dixièmes par cœur.
             push(&mut self.overview.cpu, share(cpu, machine.cpus * 1000));
         }
-        push(&mut self.overview.memory, share(memory, machine.memory));
+        if let Some(memory) = memory {
+            push(&mut self.overview.memory, share(memory, machine.memory));
+        }
+    }
+
+    /// Des relevés sont arrivés, tous sans la mémoire : le noyau du serveur ne la compte pas.
+    fn memory_missing(&self) -> bool {
+        let mut samples = self
+            .real_containers()
+            .filter_map(|c| self.list.sample(&c.id))
+            .peekable();
+        samples.peek().is_some() && samples.all(|s| s.memory.is_none())
     }
 
     /// Événements de la page ; `None` = pas pour elle.
@@ -495,7 +509,7 @@ impl DockerPlugin {
         }
         match event {
             UiEvent::Select { id, value } if id == "top-by" => {
-                self.overview.by_cpu = value == "cpu";
+                self.overview.by_cpu = Some(value == "cpu");
                 Some(Vec::new())
             }
             UiEvent::Row { id, row } if id == "top" => Some(self.go_to_container(row)),
@@ -733,7 +747,7 @@ impl DockerPlugin {
         let used: u64 = self
             .real_containers()
             .filter_map(|c| self.list.sample(&c.id))
-            .map(|s| s.memory)
+            .filter_map(|s| s.memory)
             .sum();
         let measured = |value: Option<u32>| value.map_or((0, Tone::Neutral), |v| (v, load_tone(v)));
         let cores = overview.machine.map_or_else(String::new, |m| {
@@ -749,6 +763,11 @@ impl DockerPlugin {
             )
         });
         let memory_total = overview.machine.map_or_else(String::new, |m| {
+            if self.memory_missing() {
+                return self
+                    .tr("non mesurée par ce serveur", "not measured by this server")
+                    .into();
+            }
             format!(
                 "{} {}",
                 self.tr("par les conteneurs, sur", "by containers, of"),
@@ -810,7 +829,8 @@ impl DockerPlugin {
     }
 
     fn top_view(&self) -> View {
-        let by_cpu = self.overview.by_cpu;
+        let missing = self.memory_missing();
+        let by_cpu = self.overview.by_cpu.unwrap_or(missing);
         let machine = self
             .overview
             .machine
@@ -822,7 +842,7 @@ impl DockerPlugin {
                 let value = if by_cpu {
                     u64::from(*sample.cpu.last()?)
                 } else {
-                    sample.memory
+                    sample.memory?
                 };
                 Some((c, value))
             })
@@ -880,7 +900,19 @@ impl DockerPlugin {
                 value: self.list.is_live(),
             }],
         }];
-        if rows.is_empty() {
+        if missing && !by_cpu {
+            children.push(caption(self.tr(
+                "Le noyau de ce serveur ne compte pas la mémoire des conteneurs : Docker ne peut pas la donner. C'est le réglage d'origine d'un Raspberry Pi. Pour l'activer, ajoutez à la fin de l'unique ligne de /boot/firmware/cmdline.txt :",
+                "The kernel of this server does not count the memory of containers, so Docker cannot give it. This is the default of a Raspberry Pi. To turn it on, add this at the end of the only line of /boot/firmware/cmdline.txt:",
+            )));
+            children.push(text(
+                "cgroup_enable=memory cgroup_memory=1",
+                TextStyle::Mono,
+            ));
+            children.push(caption(
+                self.tr("puis redémarrez le serveur.", "then restart the server."),
+            ));
+        } else if rows.is_empty() {
             children.push(caption(if self.list.is_live() {
                 self.tr("Relevé en cours…", "Measuring…")
             } else {
@@ -1341,6 +1373,62 @@ mod tests {
             }
         );
         assert_eq!(old.cache, Use { total: 8, free: 6 });
+    }
+
+    #[test]
+    fn a_server_that_does_not_count_memory_says_so() {
+        let (mut plugin, open) = home();
+        reply(&mut plugin, &asked(&open, "/info"), 200, INFO);
+        let round = reply(&mut plugin, &asked(&open, "/containers/json"), 200, &list());
+        let mut last = String::new();
+        for (id, _) in calls(&round).into_iter().filter(|c| c.1.contains("/stats")) {
+            let body = r#"{"cpu_stats":{"cpu_usage":{"total_usage":5},"system_cpu_usage":9,"online_cpus":4},"memory_stats":{}}"#;
+            let response = reply(&mut plugin, &id, 200, body);
+            if response.view.is_some() {
+                last = page(&response);
+            }
+        }
+        assert!(
+            last.contains("non mesurée par ce serveur") && !last.contains("0 B"),
+            "{last}"
+        );
+        assert!(last.contains(r#""selected":"cpu""#), "{last}");
+        let chosen = plugin.handle(Event::Ui(UiEvent::Select {
+            id: "top-by".into(),
+            value: "memory".into(),
+        }));
+        assert!(page(&chosen).contains("cgroup_enable=memory"));
+    }
+
+    #[test]
+    fn back_returns_to_the_page_it_came_from() {
+        let (mut plugin, open) = home();
+        reply(&mut plugin, &asked(&open, "/containers/json"), 200, &list());
+        click(&mut plugin, "go:bbbbbbbbbbbb2222");
+        assert_eq!(plugin.tab, Tab::Containers);
+        click(&mut plugin, "close");
+        assert_eq!(plugin.tab, Tab::Overview);
+
+        // Depuis la liste : la liste.
+        let tab = |plugin: &mut DockerPlugin, value: &str| {
+            let (id, value) = ("tab".into(), value.into());
+            plugin.handle(Event::Ui(UiEvent::Select { id, value }))
+        };
+        tab(&mut plugin, Tab::Containers.id());
+        let (id, row) = ("group:taches".into(), "bbbbbbbbbbbb2222".into());
+        plugin.handle(Event::Ui(UiEvent::Row { id, row }));
+        assert!(plugin.detail.is_some());
+        click(&mut plugin, "close");
+        assert!(plugin.tab == Tab::Containers && plugin.detail.is_none());
+
+        // Un conteneur supprimé entre-temps est sauté.
+        plugin.open_container("aaaaaaaaaaaa1111".into());
+        plugin.trail = vec![
+            crate::nav::Page::List(Tab::Networks),
+            crate::nav::Page::Container("disparu".into()),
+        ];
+        click(&mut plugin, "close");
+        assert!(plugin.tab == Tab::Networks && plugin.trail.is_empty());
     }
 
     #[test]

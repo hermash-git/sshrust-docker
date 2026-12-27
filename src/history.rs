@@ -8,7 +8,9 @@ use serde_json::{Value, json};
 use sshrust_plugin_sdk::api::ComposeAction;
 
 /// Lancements retenus par hôte.
-const MAX_PAST: usize = 60;
+const MAX_PAST: usize = 300;
+/// Conteneurs créés à moins de ce délai (secondes) : un seul déploiement.
+const SAME: i64 = 300;
 
 /// Heure du serveur : secondes depuis 1970 et décalage du fuseau.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +26,8 @@ pub struct Past {
     pub action: ComposeAction,
     pub ok: bool,
     pub time: i64,
+    /// Fait par un autre outil : vu à la date de création des conteneurs.
+    pub seen: bool,
 }
 
 /// Jours depuis 1970 d'une date (calendrier grégorien).
@@ -157,7 +161,7 @@ pub fn save(past: &[Past]) -> String {
     let list: Vec<Value> = past
         .iter()
         .filter_map(|p| {
-            Some(json!({ "p": p.project, "a": word(p.action)?, "ok": p.ok, "t": p.time }))
+            Some(json!({ "p": p.project, "a": word(p.action)?, "ok": p.ok, "t": p.time, "s": p.seen }))
         })
         .collect();
     Value::Array(list).to_string()
@@ -182,6 +186,7 @@ pub fn load(text: &str) -> Vec<Past> {
                 action,
                 ok: p["ok"].as_bool()?,
                 time: p["t"].as_i64()?,
+                seen: p["s"].as_bool() == Some(true),
             })
         })
         .collect()
@@ -191,6 +196,29 @@ pub fn load(text: &str) -> Vec<Past> {
 pub fn add(past: &mut Vec<Past>, new: Past) {
     past.insert(0, new);
     past.truncate(MAX_PAST);
+}
+
+/// Conteneurs de `project` créés à `time` : retient le déploiement s'il n'est pas déjà connu.
+/// `true` si la liste a changé.
+pub fn see(past: &mut Vec<Past>, project: &str, time: i64) -> bool {
+    let last = past
+        .iter_mut()
+        .filter(|p| p.project == project && p.action == ComposeAction::Up)
+        .max_by_key(|p| p.time);
+    match last {
+        Some(last) if time <= last.time => return false,
+        Some(last) if last.seen && time - last.time < SAME => last.time = time,
+        _ => past.push(Past {
+            project: project.to_owned(),
+            action: ComposeAction::Up,
+            ok: true,
+            time,
+            seen: true,
+        }),
+    }
+    past.sort_by_key(|p| std::cmp::Reverse(p.time));
+    past.truncate(MAX_PAST);
+    true
 }
 
 #[cfg(test)]
@@ -229,7 +257,7 @@ mod tests {
     #[test]
     fn past_runs_are_kept_newest_first_and_bounded() {
         let mut past = Vec::new();
-        for time in 0..70 {
+        for time in 0..310 {
             let project = "web".to_owned();
             let action = ComposeAction::Up;
             add(
@@ -239,10 +267,11 @@ mod tests {
                     action,
                     ok: time % 2 == 0,
                     time,
+                    seen: false,
                 },
             );
         }
-        assert_eq!((past.len(), past[0].time), (60, 69));
+        assert_eq!((past.len(), past[0].time), (300, 309));
         assert_eq!(load(&save(&past)), past);
         assert!(load("pas du json").is_empty());
         assert!(load(r#"[{"p":"x","a":"rm","ok":true,"t":1}]"#).is_empty());

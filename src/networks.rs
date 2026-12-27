@@ -477,6 +477,10 @@ mod tests {
         }
         let ask = click(&mut plugin, "clean:unused");
         assert!(page(&ask).contains("\"old\""));
+        assert!(
+            !page(&ask).contains("shop_default"),
+            "la question seule : toujours visible"
+        );
         let asked = calls(&click(&mut plugin, "res-ok"));
         assert_eq!(asked.len(), 1);
         assert_eq!(asked[0].1, "DELETE /networks/n2");

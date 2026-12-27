@@ -14,11 +14,12 @@ Rien n’est installé sur le serveur ; SSHRUST joint `/var/run/docker.sock` par
 - Volumes : taille, qui les utilise, création, parcours en lecture seule (par un petit conteneur temporaire, supprimé à la fermeture).
 - Réseaux : sous-réseau, conteneurs reliés et leur adresse, création.
 - Nettoyage des images, du cache de construction, des volumes et des réseaux : taille estimée avant, noms exacts à confirmer, place libérée après.
-- Stacks (projets compose) : démarrer, redémarrer, télécharger les images, `down` (confirmé), conteneurs de la stack, options et sortie en direct d’un déploiement, commandes déjà lancées depuis SSHRUST et date de création de chaque conteneur.
+- Stacks (projets compose) : démarrer, redémarrer, télécharger les images, `down` (confirmé), conteneurs de la stack, options et sortie en direct d’un déploiement, historique des déploiements (aussi ceux d’un autre outil, vus quand le plugin est ouvert ou à sa prochaine ouverture) et date de création de chaque conteneur.
 - Fichiers compose et `.env` modifiés sur place, aussi pour une stack créée par un outil en conteneur (Dockhand, Portainer…) si ses fichiers sont sur le même serveur : numéros de ligne, couleurs, annulation ; réseaux et volumes non définis, ports sensibles ouverts à tous, variables manquantes… trouvés pendant la frappe, avec une correction quand elle est sûre ; Docker vérifie le fichier avant qu’il soit enregistré et déployé. Valeurs du `.env` masquées jusqu’à votre demande. Un fichier changé sur le serveur n’est jamais écrasé sans vous montrer les différences.
 - « Shell » dans un conteneur en marche : SSHRUST vous demande confirmation, puis ouvre un onglet terminal avec `docker exec -it`.
 - Sans le socket transféré, la même chose par `docker system dial-stdio`, et `sudo` après une fenêtre de SSHRUST.
 - Hôte choisi parmi ceux où vous avez coché Docker dans la carte du plugin ; le dernier est retenu.
+- La mémoire des conteneurs est dite « non mesurée » quand le noyau du serveur ne la compte pas (réglage d’origine d’un Raspberry Pi) : ajoutez `cgroup_enable=memory cgroup_memory=1` à la ligne de `/boot/firmware/cmdline.txt`, puis redémarrez-le.
 
 Permissions : `docker` (donnée hôte par hôte ; l’accès à Docker est un accès root sur ce serveur),
 `docker.files` (fichiers compose et `.env` des stacks, sur les mêmes hôtes), `hosts.read` (noms des hôtes, jamais un secret), `storage` (l’hôte retenu).
