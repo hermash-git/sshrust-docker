@@ -10,7 +10,7 @@ use sshrust_plugin_sdk::api::{
 use sshrust_plugin_sdk::view::{row, text};
 
 use crate::browse::LABEL;
-use crate::containers::Health;
+use crate::containers::{Health, memory_text};
 use crate::resources::{Panel, encode, grid, lines};
 use crate::{Container, DockerPlugin, Tab, action, caption, is_safe_name, short, size};
 
@@ -502,6 +502,13 @@ impl DockerPlugin {
         samples.peek().is_some() && samples.all(|s| s.memory.is_none())
     }
 
+    /// Au moins une mémoire vient de la liste des processus.
+    fn memory_estimated(&self) -> bool {
+        self.real_containers()
+            .filter_map(|c| self.list.sample(&c.id))
+            .any(|s| s.estimated)
+    }
+
     /// Événements de la page ; `None` = pas pour elle.
     pub(crate) fn overview_ui(&mut self, event: &UiEvent) -> Option<Vec<Request>> {
         if self.tab != Tab::Overview {
@@ -768,11 +775,12 @@ impl DockerPlugin {
                     .tr("non mesurée par ce serveur", "not measured by this server")
                     .into();
             }
-            format!(
-                "{} {}",
-                self.tr("par les conteneurs, sur", "by containers, of"),
-                size(m.memory)
-            )
+            let by = if self.memory_estimated() {
+                self.tr("estimée, sur", "estimated, of")
+            } else {
+                self.tr("par les conteneurs, sur", "by containers, of")
+            };
+            format!("{by} {}", size(m.memory))
         });
         let (disk, gauge, free) = match &overview.disk {
             Some(disk) => (
@@ -828,6 +836,18 @@ impl DockerPlugin {
         ]
     }
 
+    /// Pourquoi Docker ne donne pas la mémoire, et comment y remédier.
+    fn memory_help(&self) -> [View; 3] {
+        [
+            caption(self.tr(
+                "Le noyau de ce serveur ne compte pas la mémoire des conteneurs : Docker ne peut pas la donner. C'est le réglage d'origine d'un Raspberry Pi. Pour l'activer, ajoutez à la fin de l'unique ligne de /boot/firmware/cmdline.txt :",
+                "The kernel of this server does not count the memory of containers, so Docker cannot give it. This is the default of a Raspberry Pi. To turn it on, add this at the end of the only line of /boot/firmware/cmdline.txt:",
+            )),
+            text("cgroup_enable=memory cgroup_memory=1", TextStyle::Mono),
+            caption(self.tr("puis redémarrez le serveur.", "then restart the server.")),
+        ]
+    }
+
     fn top_view(&self) -> View {
         let missing = self.memory_missing();
         let by_cpu = self.overview.by_cpu.unwrap_or(missing);
@@ -835,31 +855,29 @@ impl DockerPlugin {
             .overview
             .machine
             .unwrap_or(Machine { cpus: 0, memory: 0 });
-        let mut found: Vec<(&Container, u64)> = self
+        let mut found: Vec<(&Container, u64, String)> = self
             .real_containers()
             .filter_map(|c| {
                 let sample = self.list.sample(&c.id)?;
-                let value = if by_cpu {
-                    u64::from(*sample.cpu.last()?)
+                Some(if by_cpu {
+                    let last = *sample.cpu.last()?;
+                    (c, u64::from(last), self.percent(last))
                 } else {
-                    sample.memory?
-                };
-                Some((c, value))
+                    (c, sample.memory?, memory_text(sample))
+                })
             })
             .collect();
         found.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.name.cmp(&b.0.name)));
         found.truncate(TOP);
         let rows: Vec<(String, Vec<View>)> = found
             .into_iter()
-            .map(|(c, value)| {
-                let (shown, part) = if by_cpu {
-                    (
-                        self.percent(value.min(u64::from(u32::MAX)) as u32),
-                        share(value, machine.cpus * 1000),
-                    )
+            .map(|(c, value, shown)| {
+                let whole = if by_cpu {
+                    machine.cpus * 1000
                 } else {
-                    (size(value), share(value, machine.memory))
+                    machine.memory
                 };
+                let part = share(value, whole);
                 (
                     c.id.clone(),
                     vec![
@@ -901,17 +919,7 @@ impl DockerPlugin {
             }],
         }];
         if missing && !by_cpu {
-            children.push(caption(self.tr(
-                "Le noyau de ce serveur ne compte pas la mémoire des conteneurs : Docker ne peut pas la donner. C'est le réglage d'origine d'un Raspberry Pi. Pour l'activer, ajoutez à la fin de l'unique ligne de /boot/firmware/cmdline.txt :",
-                "The kernel of this server does not count the memory of containers, so Docker cannot give it. This is the default of a Raspberry Pi. To turn it on, add this at the end of the only line of /boot/firmware/cmdline.txt:",
-            )));
-            children.push(text(
-                "cgroup_enable=memory cgroup_memory=1",
-                TextStyle::Mono,
-            ));
-            children.push(caption(
-                self.tr("puis redémarrez le serveur.", "then restart the server."),
-            ));
+            children.extend(self.memory_help());
         } else if rows.is_empty() {
             children.push(caption(if self.list.is_live() {
                 self.tr("Relevé en cours…", "Measuring…")
@@ -932,6 +940,13 @@ impl DockerPlugin {
                 (self.tr("Part du serveur", "Share of the server"), 3),
             ];
             children.push(grid("top", &columns, rows));
+            if !by_cpu && self.memory_estimated() {
+                children.push(caption(self.tr(
+                    "≈ : additionnée d'après les processus, donc souvent un peu trop haute.",
+                    "≈: added up from the processes, so often a little too high.",
+                )));
+                children.extend(self.memory_help());
+            }
         }
         View::Card { children }
     }
@@ -1375,19 +1390,72 @@ mod tests {
         assert_eq!(old.cache, Use { total: 8, free: 6 });
     }
 
+    /// Répond à tout un tour de relevés sans mémoire ; `processes` : réponse aux `top`
+    /// (`None` = refusés). Rend la page dessinée à la fin.
+    fn measure(plugin: &mut DockerPlugin, round: &Response, processes: Option<&str>) -> Response {
+        const NO_MEMORY: &str = r#"{"cpu_stats":{"cpu_usage":{"total_usage":5},"system_cpu_usage":9,"online_cpus":4},"memory_stats":{}}"#;
+        let mut waiting = calls(round);
+        let mut last = None;
+        while let Some((id, call)) = waiting.pop() {
+            let response = if call.contains("/stats") {
+                reply(plugin, &id, 200, NO_MEMORY)
+            } else if call.contains("/top") {
+                let (code, body) = processes.map_or((500, "{}"), |body| (200, body));
+                reply(plugin, &id, code, body)
+            } else {
+                continue;
+            };
+            waiting.extend(calls(&response));
+            if response.view.is_some() {
+                last = Some(response);
+            }
+        }
+        last.expect("page")
+    }
+
+    #[test]
+    fn memory_is_estimated_from_the_processes_when_the_kernel_does_not_count_it() {
+        const TOP: &str =
+            r#"{"Titles":["PID","RSS"],"Processes":[["10","1000000"],["11","24000"],["12","?"]]}"#;
+        let (mut plugin, open) = home();
+        reply(&mut plugin, &asked(&open, "/info"), 200, INFO);
+        let round = reply(&mut plugin, &asked(&open, "/containers/json"), 200, &list());
+        let shown = page(&measure(&mut plugin, &round, Some(TOP)));
+        assert!(
+            shown.contains("≈ ") && shown.contains("estimée, sur"),
+            "{shown}"
+        );
+        assert!(shown.contains(r#""selected":"memory""#), "{shown}");
+        assert!(shown.contains("cgroup_enable=memory"));
+        assert!(!shown.contains("non mesurée"));
+        let known = plugin
+            .real_containers()
+            .find_map(|c| plugin.list.sample(&c.id));
+        assert_eq!(known.unwrap().memory, Some(1_024_000 * 1024));
+        // Tour suivant : l'estimation reste, sans relancer `ps` à chaque fois.
+        let timer = plugin.handle(Event::Timer { id: "live".into() });
+        let round = reply(
+            &mut plugin,
+            &asked(&timer, "/containers/json"),
+            200,
+            &list(),
+        );
+        for (id, call) in calls(&round).into_iter().filter(|c| c.1.contains("/stats")) {
+            let next = reply(&mut plugin, &id, 200, r#"{"memory_stats":{}}"#);
+            assert!(calls(&next).iter().all(|c| !c.1.contains("/top")), "{call}");
+        }
+        let known = plugin
+            .real_containers()
+            .find_map(|c| plugin.list.sample(&c.id));
+        assert!(known.unwrap().estimated);
+    }
+
     #[test]
     fn a_server_that_does_not_count_memory_says_so() {
         let (mut plugin, open) = home();
         reply(&mut plugin, &asked(&open, "/info"), 200, INFO);
         let round = reply(&mut plugin, &asked(&open, "/containers/json"), 200, &list());
-        let mut last = String::new();
-        for (id, _) in calls(&round).into_iter().filter(|c| c.1.contains("/stats")) {
-            let body = r#"{"cpu_stats":{"cpu_usage":{"total_usage":5},"system_cpu_usage":9,"online_cpus":4},"memory_stats":{}}"#;
-            let response = reply(&mut plugin, &id, 200, body);
-            if response.view.is_some() {
-                last = page(&response);
-            }
-        }
+        let last = page(&measure(&mut plugin, &round, None));
         assert!(
             last.contains("non mesurée par ce serveur") && !last.contains("0 B"),
             "{last}"

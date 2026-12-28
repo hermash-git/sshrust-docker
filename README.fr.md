@@ -19,7 +19,7 @@ Rien n’est installé sur le serveur ; SSHRUST joint `/var/run/docker.sock` par
 - « Shell » dans un conteneur en marche : SSHRUST vous demande confirmation, puis ouvre un onglet terminal avec `docker exec -it`.
 - Sans le socket transféré, la même chose par `docker system dial-stdio`, et `sudo` après une fenêtre de SSHRUST.
 - Hôte choisi parmi ceux où vous avez coché Docker dans la carte du plugin ; le dernier est retenu.
-- La mémoire des conteneurs est dite « non mesurée » quand le noyau du serveur ne la compte pas (réglage d’origine d’un Raspberry Pi) : ajoutez `cgroup_enable=memory cgroup_memory=1` à la ligne de `/boot/firmware/cmdline.txt`, puis redémarrez-le.
+- Quand le noyau du serveur ne compte pas la mémoire des conteneurs (réglage d’origine d’un Raspberry Pi), le plugin additionne celle de leurs processus et l’affiche avec « ≈ ». Pour le chiffre exact, ajoutez `cgroup_enable=memory cgroup_memory=1` à la ligne de `/boot/firmware/cmdline.txt`, puis redémarrez-le.
 
 Permissions : `docker` (donnée hôte par hôte ; l’accès à Docker est un accès root sur ce serveur),
 `docker.files` (fichiers compose et `.env` des stacks, sur les mêmes hôtes), `hosts.read` (noms des hôtes, jamais un secret), `storage` (l’hôte retenu).

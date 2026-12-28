@@ -9,6 +9,7 @@ use sshrust_plugin_sdk::api::{
 };
 use sshrust_plugin_sdk::view::{card, muted, row, text};
 
+use crate::containers::memory_text;
 use crate::form::{self, Field, Form, RESTARTS};
 use crate::{
     Container, DockerPlugin, action, caption, is_container_ref, is_safe_name, short, size, status,
@@ -1052,13 +1053,21 @@ impl DockerPlugin {
             ),
             tile(
                 self.tr("Mémoire", "Memory"),
-                sample.and_then(|s| s.memory).map(size),
+                sample.map(memory_text),
                 sample.map(|s| &s.memory_curve),
                 Tone::Success,
                 sample.map_or_else(String::new, |s| {
                     if s.memory.is_none() {
                         return self
                             .tr("non mesurée par ce serveur", "not measured by this server")
+                            .into();
+                    }
+                    if s.estimated {
+                        return self
+                            .tr(
+                                "estimée d'après ses processus",
+                                "estimated from its processes",
+                            )
                             .into();
                     }
                     format!(

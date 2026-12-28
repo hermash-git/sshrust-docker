@@ -23,6 +23,8 @@ const HISTORY: usize = 60;
 const PERIOD: u32 = 5;
 const FIRST_PERIOD: u32 = 2;
 const TIMER: &str = "live";
+/// Tours entre deux lectures des processus : chacune lance un `ps` sur le serveur.
+const PROCESS_ROUNDS: u8 = 4;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Health {
@@ -138,14 +140,20 @@ impl Verb {
 }
 
 /// Derniers relevés d'un conteneur.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Sample {
     /// Compteurs du relevé précédent : temps du conteneur, temps de la machine.
     last: Option<(u64, u64)>,
     /// Dixièmes de pour cent, comme `docker stats` (100 % = un cœur).
     pub cpu: Vec<u32>,
-    /// Absente si le noyau du serveur ne la compte pas (Raspberry Pi OS par défaut).
+    /// Absente si le noyau du serveur ne la compte pas (Raspberry Pi OS par défaut) et que
+    /// ses processus n'ont pas encore été lus.
     pub memory: Option<u64>,
+    /// `memory` vient de la liste des processus : un ordre de grandeur, car la mémoire
+    /// partagée entre eux est comptée plusieurs fois.
+    pub estimated: bool,
+    /// Tours à passer avant de relire les processus ; `None` = le serveur a refusé.
+    rest: Option<u8>,
     pub limit: u64,
     /// Mémoire en pour cent de la limite, comme `cpu` au fil des relevés.
     pub memory_curve: Vec<u32>,
@@ -154,7 +162,60 @@ pub struct Sample {
     pub disk: (u64, u64),
 }
 
+impl Default for Sample {
+    fn default() -> Self {
+        Self {
+            last: None,
+            cpu: Vec::new(),
+            memory: None,
+            estimated: false,
+            rest: Some(0),
+            limit: 0,
+            memory_curve: Vec::new(),
+            network: (0, 0),
+            disk: (0, 0),
+        }
+    }
+}
+
 impl Sample {
+    /// Le noyau ne donne pas la mémoire : il faut lire les processus à ce tour.
+    fn wants_processes(&mut self) -> bool {
+        if self.memory.is_some() && !self.estimated {
+            return false;
+        }
+        match &mut self.rest {
+            Some(0) => true,
+            Some(rest) => {
+                *rest -= 1;
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Réponse de `GET /containers/{id}/top` : somme de la mémoire des processus, en Kio.
+    fn estimate(&mut self, json: Option<&Value>) {
+        let kib = json.and_then(|json| {
+            let titles = json["Titles"].as_array()?;
+            let column = titles.iter().position(|t| t == "RSS")?;
+            let rows = json["Processes"].as_array()?;
+            let used = rows
+                .iter()
+                .filter_map(|row| row[column].as_str()?.parse::<u64>().ok());
+            Some(used.fold(0, u64::saturating_add))
+        });
+        let Some(kib) = kib.filter(|kib| *kib > 0) else {
+            self.rest = None;
+            self.memory = None;
+            self.estimated = false;
+            return;
+        };
+        self.rest = Some(PROCESS_ROUNDS);
+        self.memory = Some(kib.saturating_mul(1024));
+        self.estimated = true;
+    }
+
     /// Ajoute une réponse de `GET /containers/{id}/stats?stream=false&one-shot=true`. Le
     /// processeur se calcule entre deux réponses : la première ne donne que la mémoire.
     pub fn add(&mut self, json: &Value) {
@@ -180,12 +241,17 @@ impl Sample {
             .or(memory["stats"]["total_inactive_file"].as_u64())
             .unwrap_or(0);
         // Un conteneur en marche n'occupe jamais zéro octet.
-        self.memory = memory["usage"]
+        let measured = memory["usage"]
             .as_u64()
             .filter(|used| *used > 0)
             .map(|used| used.saturating_sub(cache));
+        // Une estimation reste affichée jusqu'à la suivante.
+        if measured.is_some() || !self.estimated {
+            self.memory = measured;
+            self.estimated = false;
+        }
         self.limit = memory["limit"].as_u64().unwrap_or(0);
-        if self.memory.is_some() {
+        if measured.is_some() {
             self.memory_curve.push(u32::from(self.memory_percent()));
         }
         let extra = self.memory_curve.len().saturating_sub(HISTORY);
@@ -218,13 +284,20 @@ impl Sample {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    Stats,
+    /// Mémoire des processus, quand les statistiques ne l'ont pas.
+    Processes,
+}
+
 #[derive(Debug)]
 struct Live {
     on: bool,
     /// Conteneurs qui restent à lire dans ce tour.
-    queue: VecDeque<String>,
+    queue: VecDeque<(String, Reading)>,
     /// Lectures en cours : demande → conteneur.
-    pending: BTreeMap<String, String>,
+    pending: BTreeMap<String, (String, Reading)>,
     samples: BTreeMap<String, Sample>,
 }
 
@@ -307,6 +380,15 @@ impl List {
     pub(crate) fn is_busy(&self, id: &str) -> bool {
         self.jobs.queue.iter().any(|(_, c)| c == id)
             || self.jobs.pending.values().any(|(_, c)| c == id)
+    }
+}
+
+/// Mémoire d'un relevé : « ≈ » devant une estimation, un tiret si elle est inconnue.
+pub(crate) fn memory_text(sample: &Sample) -> String {
+    match sample.memory {
+        Some(used) if sample.estimated => format!("≈ {}", size(used)),
+        Some(used) => size(used),
+        None => "—".into(),
     }
 }
 
@@ -577,19 +659,27 @@ impl DockerPlugin {
             };
             return Some((self.job_done(&container, failure), true));
         }
-        let container = self.list.live.pending.remove(id)?;
-        match reply {
-            Ok((200, body)) => {
-                let json = serde_json::from_str(body).unwrap_or(Value::Null);
-                self.list
-                    .live
-                    .samples
-                    .entry(container)
-                    .or_default()
-                    .add(&json);
+        let (container, reading) = self.list.live.pending.remove(id)?;
+        let json = match reply {
+            Ok((200, body)) => Some(serde_json::from_str(body).unwrap_or(Value::Null)),
+            _ => None,
+        };
+        let live = &mut self.list.live;
+        match (reading, json) {
+            (Reading::Stats, Some(json)) => {
+                let sample = live.samples.entry(container.clone()).or_default();
+                sample.add(&json);
+                if sample.wants_processes() {
+                    live.queue.push_front((container, Reading::Processes));
+                }
             }
-            _ => {
-                self.list.live.samples.remove(&container);
+            (Reading::Stats, None) => {
+                live.samples.remove(&container);
+            }
+            (Reading::Processes, json) => {
+                if let Some(sample) = live.samples.get_mut(&container) {
+                    sample.estimate(json.as_ref());
+                }
             }
         }
         Some(self.next_samples())
@@ -601,12 +691,22 @@ impl DockerPlugin {
         };
         let mut requests = Vec::new();
         while self.list.live.pending.len() < PARALLEL {
-            let Some(container) = self.list.live.queue.pop_front() else {
+            let Some((container, reading)) = self.list.live.queue.pop_front() else {
                 break;
             };
             let id = self.next_id("live");
-            let path = format!("/containers/{container}/stats?stream=false&one-shot=true");
-            self.list.live.pending.insert(id.clone(), container);
+            let path = match reading {
+                Reading::Stats => {
+                    format!("/containers/{container}/stats?stream=false&one-shot=true")
+                }
+                Reading::Processes => {
+                    format!("/containers/{container}/top?ps_args=-eo%20pid,rss")
+                }
+            };
+            self.list
+                .live
+                .pending
+                .insert(id.clone(), (container, reading));
             requests.push(Request::Docker {
                 id,
                 host,
@@ -659,14 +759,14 @@ impl DockerPlugin {
         if !self.list.live.on {
             return Vec::new();
         }
-        self.list.live.queue = if self.tab == Tab::Overview {
+        let ids: Vec<String> = if self.tab == Tab::Overview {
             self.real_containers()
                 .filter(|c| c.state == "running")
                 .take(MAX_ROWS)
                 .map(|c| c.id.clone())
                 .collect()
         } else if self.form.is_some() {
-            VecDeque::new()
+            Vec::new()
         } else if let Some(detail) = &self.detail {
             self.container(&detail.id)
                 .filter(|c| c.state == "running")
@@ -680,6 +780,7 @@ impl DockerPlugin {
                 .map(|c| c.id.clone())
                 .collect()
         };
+        self.list.live.queue = ids.into_iter().map(|id| (id, Reading::Stats)).collect();
         self.next_samples().0
     }
 
@@ -1065,11 +1166,13 @@ impl DockerPlugin {
             None => caption("—"),
         };
         let memory = match sample.and_then(|s| Some((s, s.memory?))) {
-            Some((sample, used)) => {
+            // Sans limite connue, une jauge vide dirait « presque rien ».
+            Some((sample, _)) if sample.estimated => caption(memory_text(sample)),
+            Some((sample, _)) => {
                 let percent = sample.memory_percent();
                 View::Lines {
                     children: vec![
-                        caption(size(used)),
+                        caption(memory_text(sample)),
                         View::Meter {
                             value: percent,
                             tone: match percent {

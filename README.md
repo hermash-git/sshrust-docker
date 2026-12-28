@@ -19,7 +19,7 @@ Nothing is installed on the server; SSHRUST reaches `/var/run/docker.sock` over 
 - "Shell" in a running container: SSHRUST asks you, then opens a terminal tab with `docker exec -it`.
 - Without the forwarded socket, the same through `docker system dial-stdio`, and `sudo` after a SSHRUST window.
 - Host chosen among the hosts where you ticked Docker in the plugin card; the last one is remembered.
-- Memory of containers shows as not measured when the kernel of the server does not count it (default of a Raspberry Pi): add `cgroup_enable=memory cgroup_memory=1` to the line of `/boot/firmware/cmdline.txt`, then restart it.
+- When the kernel of the server does not count the memory of containers (default of a Raspberry Pi), the plugin adds up the memory of their processes and shows it with “≈”. For the exact figure, add `cgroup_enable=memory cgroup_memory=1` to the line of `/boot/firmware/cmdline.txt`, then restart it.
 
 Permissions: `docker` (given host by host; Docker access is root access on that server),
 `docker.files` (compose files and `.env` of the stacks, on the same hosts), `hosts.read` (host names, never a secret), `storage` (the remembered host).
