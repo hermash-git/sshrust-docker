@@ -1,0 +1,10 @@
+# Small stack deployed by tests/real.sh from this very repository.
+services:
+  web:
+    image: busybox:1.37
+    command: ["httpd", "-f", "-p", "80", "-h", "/www"]
+    environment:
+      MESSAGE: ${MESSAGE:-missing}
+    volumes:
+      # A relative folder: found only if the receiver has the same path as the server.
+      - ./www:/www:ro

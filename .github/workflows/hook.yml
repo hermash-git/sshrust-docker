@@ -1,0 +1,33 @@
+# Webhook receiver (hook/): tests, then a real deployment on the Docker of the runner.
+# Publishes nothing.
+name: hook
+
+on:
+  push:
+    branches: [main, dev]
+    paths: ["hook/**", ".github/workflows/hook.yml"]
+  pull_request:
+    paths: ["hook/**", ".github/workflows/hook.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - run: cargo fmt --check
+        working-directory: hook
+      - run: cargo clippy --locked --all-targets -- -D warnings
+        working-directory: hook
+      - run: cargo test --locked
+        working-directory: hook
+      # Deploys tests/stack from the pushed branch: not possible from a pull request.
+      - name: Real deployment
+        if: github.event_name != 'pull_request'
+        run: sh hook/tests/real.sh "$GITHUB_REF_NAME"
