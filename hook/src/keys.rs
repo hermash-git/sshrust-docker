@@ -2,6 +2,7 @@
 //! privée ; l'utilisateur ajoute la partie publique à son dépôt, en lecture seule. Aucun mot de
 //! passe ni jeton de son compte n'arrive donc sur le serveur.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -18,13 +19,20 @@ pub fn public(settings: &Settings, project: &str) -> Option<String> {
     Some(text.trim().to_owned())
 }
 
+fn only_owner(path: &Path, mode: u32) -> std::io::Result<()> {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+
 /// Partie publique ; la clé est créée si besoin.
 pub fn make(settings: &Settings, project: &str) -> Result<String, Problem> {
+    let folder = settings.dir.join("keys");
+    let path = path(settings, project);
+    std::fs::create_dir_all(&folder)?;
+    // Avant la clé : selon sa version, `ssh-keygen` la crée lisible par tous, et `ssh` la refuse.
+    only_owner(&folder, 0o700)?;
     if let Some(key) = public(settings, project) {
         return Ok(key);
     }
-    let path = path(settings, project);
-    std::fs::create_dir_all(settings.dir.join("keys"))?;
     // Reste d'une création interrompue : `ssh-keygen` demanderait s'il faut l'écraser.
     let _ = std::fs::remove_file(&path);
     let made = Command::new(&settings.ssh_keygen)
@@ -35,6 +43,9 @@ pub fn make(settings: &Settings, project: &str) -> Result<String, Problem> {
         .stdin(Stdio::null())
         .output()
         .map_err(|e| Problem::Storage(format!("ssh-keygen: {e}")))?;
+    if made.status.success() {
+        only_owner(&path, 0o600)?;
+    }
     public(settings, project)
         .filter(|_| made.status.success())
         .ok_or_else(|| {

@@ -235,8 +235,15 @@ async fn a_private_repository_is_read_with_the_key_of_its_stack() {
         &ssh,
         "#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/ssh-calls\"\nfor last; do :; done\nexec sh -c \"$last\"\n",
     );
+    // Certaines versions laissent la clé lisible par tous.
+    let ssh_keygen = folder.0.join("ssh-keygen");
+    program(
+        &ssh_keygen,
+        "#!/bin/sh\nssh-keygen \"$@\" || exit 1\nfor last; do :; done\nchmod 644 \"$last\"\n",
+    );
     let settings = Settings {
         ssh,
+        ssh_keygen,
         protocols: "ssh".into(),
         ..folder.settings()
     };
@@ -253,8 +260,9 @@ async fn a_private_repository_is_read_with_the_key_of_its_stack() {
     let key = keys::public(&settings, "web").unwrap();
     assert!(key.starts_with("ssh-ed25519 "), "{key}");
     let private = settings.dir.join("keys/web");
-    let mode = std::fs::metadata(&private).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o600);
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&private), 0o600);
+    assert_eq!(mode(private.parent().unwrap()), 0o700);
 
     let hook = hooks::load(&settings).unwrap().remove(0);
     let run = deploy_now(&settings, &hook, Trigger::Push).await.unwrap();
