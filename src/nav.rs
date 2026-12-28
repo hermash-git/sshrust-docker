@@ -13,19 +13,22 @@ pub(crate) enum Page {
     List(Tab),
     Container(String),
     Stack(String),
+    /// « Git et webhooks ».
+    Hooks,
     Resource(Tab, String),
 }
 
 /// Fermeture d'une fiche, avec ou sans abandon des modifications.
 pub(crate) fn is_back(event: &UiEvent) -> bool {
     matches!(event, UiEvent::Click { id }
-        if matches!(id.as_str(), "close" | "stack-close" | "stack-leave-yes" | "res-back"))
+        if matches!(id.as_str(), "close" | "hook-close" | "stack-close" | "stack-leave-yes" | "res-back"))
 }
 
 impl DockerPlugin {
     pub(crate) fn current_page(&self) -> Page {
         match self.tab {
             Tab::Containers => self.detail.as_ref().map(|d| Page::Container(d.id.clone())),
+            Tab::Compose if self.hooks.is_open() => Some(Page::Hooks),
             Tab::Compose => self
                 .stacks
                 .open_name()
@@ -62,7 +65,7 @@ impl DockerPlugin {
     /// enregistrées n'est jamais remplacée.
     fn exists(&self, page: &Page) -> bool {
         match page {
-            Page::List(_) => true,
+            Page::List(_) | Page::Hooks => true,
             Page::Container(id) => self.container(id).is_some(),
             Page::Stack(name) => {
                 self.stacks.open_name() == Some(name.as_str())
@@ -74,13 +77,22 @@ impl DockerPlugin {
 
     fn show_page(&mut self, page: Page) -> Vec<Request> {
         match page {
-            Page::List(tab) => self.open_tab(tab),
+            Page::List(tab) => {
+                self.hooks.close();
+                self.open_tab(tab)
+            }
             Page::Container(id) => {
                 let mut requests = self.open_tab(Tab::Containers);
                 requests.extend(self.open_container(id));
                 requests
             }
+            Page::Hooks => {
+                let mut requests = self.open_tab(Tab::Compose);
+                requests.extend(self.open_hooks(None));
+                requests
+            }
             Page::Stack(name) => {
+                self.hooks.close();
                 let mut requests = self.open_tab(Tab::Compose);
                 if self.stacks.open_name() != Some(name.as_str()) {
                     requests.extend(self.open_stack(&name));

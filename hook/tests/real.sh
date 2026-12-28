@@ -26,6 +26,16 @@ docker run -d --name "$name" --restart unless-stopped --security-opt label=disab
 sleep 2
 hook health
 
+# Like the plugin: through the Docker API, with a terminal, one line of JSON comes back.
+api() { curl -s --unix-socket /var/run/docker.sock -H 'Content-Type: application/json' -d "$2" "http://docker$1"; }
+exec=$(api "/containers/$name/exec" '{"AttachStdout":true,"AttachStderr":true,"Tty":true,"Cmd":["roselet-hook","list"]}' |
+    sed -n 's/.*"Id":"\([0-9a-f]*\)".*/\1/p')
+answer=$(api "/exec/$exec/start" '{"Detach":false,"Tty":true}' | tr -d '\r')
+case $answer in
+    '{'*'"stacks":[]'*'}') ;;
+    *) fail "answer through the API: $answer" ;;
+esac
+
 settings='{"project":"'$stack'","repo":"https://github.com/hermash-git/sshrust-docker","branch":"'$branch'","files":["hook/tests/stack/compose.yaml"],"env":"MESSAGE=hello\n"}'
 secret=$(docker exec -e ROSELET_HOOK_INPUT="$settings" "$name" roselet-hook set |
     sed -n 's/.*"secret":"\([0-9a-f]*\)".*/\1/p')

@@ -3,8 +3,9 @@
 Small program that runs on your server, in a container, and redeploys Docker Compose stacks from
 Git: when GitHub calls it (webhook), or by looking at the repository from time to time.
 
-**In progress**: the Docker plugin will install it and fill in its settings. No image is
-published yet.
+The Docker plugin installs it and fills in its settings: Stacks tab, "Git and webhooks". Its image,
+`ghcr.io/hermash-git/roselet-hook`, is built from this folder by GitHub (`hook.yml`) and holds no
+secret.
 
 ## How it works
 

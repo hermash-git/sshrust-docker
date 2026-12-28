@@ -3,7 +3,7 @@
 # Plugin Docker de SSHRUST
 
 Plugin officiel de SSHRUST : gérer le moteur Docker d’un serveur **par sa connexion SSH**.
-Rien n’est installé sur le serveur ; SSHRUST joint `/var/run/docker.sock` par SSH
+Rien n’est installé sur le serveur, sauf le récepteur de webhooks si vous le demandez ; SSHRUST joint `/var/run/docker.sock` par SSH
 (`direct-streamlocal`) et le plugin ne voit jamais un secret.
 
 - Vue d’ensemble, la première page : conteneurs à regarder (défaillants, mémoire dépassée, en erreur), charge du serveur, plus gourmands, place à récupérer, activité des dernières 24 heures en direct.
@@ -16,13 +16,14 @@ Rien n’est installé sur le serveur ; SSHRUST joint `/var/run/docker.sock` par
 - Nettoyage des images, du cache de construction, des volumes et des réseaux : taille estimée avant, noms exacts à confirmer, place libérée après.
 - Stacks (projets compose) : démarrer, redémarrer, télécharger les images, `down` (confirmé), conteneurs de la stack, options et sortie en direct d’un déploiement, historique des déploiements (aussi ceux d’un autre outil, vus quand le plugin est ouvert ou à sa prochaine ouverture) et date de création de chaque conteneur.
 - Fichiers compose et `.env` modifiés sur place, aussi pour une stack créée par un outil en conteneur (Dockhand, Portainer…) si ses fichiers sont sur le même serveur : numéros de ligne, couleurs, annulation ; réseaux et volumes non définis, ports sensibles ouverts à tous, variables manquantes… trouvés pendant la frappe, avec une correction quand elle est sûre ; Docker vérifie le fichier avant qu’il soit enregistré et déployé. Valeurs du `.env` masquées jusqu’à votre demande. Un fichier changé sur le serveur n’est jamais écrasé sans vous montrer les différences.
+- Git et webhooks (onglet Stacks) : un petit conteneur, le récepteur, installé avec un bouton, redéploie une stack depuis son dépôt Git à chaque push, ou en vérifiant le dépôt régulièrement, même quand SSHRUST est fermé. Une seule adresse publique sert toutes les stacks ; l’adresse, le secret et les étapes pour GitHub sont donnés, avec « Déployer maintenant », la sortie des 20 derniers déploiements et un nouveau secret à tout moment. Dépôts publics seulement pour l’instant. Il contrôle Docker, donc ne reliez que des dépôts de confiance : voir [`hook/`](hook/README.md).
 - « Shell » dans un conteneur en marche : SSHRUST vous demande confirmation, puis ouvre un onglet terminal avec `docker exec -it`.
 - Sans le socket transféré, la même chose par `docker system dial-stdio`, et `sudo` après une fenêtre de SSHRUST.
 - Hôte choisi parmi ceux où vous avez coché Docker dans la carte du plugin ; le dernier est retenu.
 - Quand le noyau du serveur ne compte pas la mémoire des conteneurs (réglage d’origine d’un Raspberry Pi), le plugin additionne celle de leurs processus et l’affiche avec « ≈ ». Pour le chiffre exact, ajoutez `cgroup_enable=memory cgroup_memory=1` à la ligne de `/boot/firmware/cmdline.txt`, puis redémarrez-le.
 
 Permissions : `docker` (donnée hôte par hôte ; l’accès à Docker est un accès root sur ce serveur),
-`docker.files` (fichiers compose et `.env` des stacks, sur les mêmes hôtes), `hosts.read` (noms des hôtes, jamais un secret), `storage` (l’hôte retenu).
+`docker.files` (fichiers compose et `.env` des stacks, sur les mêmes hôtes), `hosts.read` (noms des hôtes, jamais un secret), `storage` (l’hôte retenu, l’historique des déploiements et l’adresse publique du récepteur).
 
 Compilation : `cargo build --release --target wasm32-unknown-unknown`.
 Tests : `cargo test`.

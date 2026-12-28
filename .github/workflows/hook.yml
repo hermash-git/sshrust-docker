@@ -1,5 +1,6 @@
-# Webhook receiver (hook/): tests, then a real deployment on the Docker of the runner.
-# Publishes nothing.
+# Webhook receiver (hook/): tests, a real deployment on the Docker of the runner, then its image
+# (ghcr.io/<owner>/roselet-hook:<version>) if that version is not published yet: a version never
+# changes once it is out, because the plugin asks for a precise one.
 name: hook
 
 on:
@@ -31,3 +32,39 @@ jobs:
       - name: Real deployment
         if: github.event_name != 'pull_request'
         run: sh hook/tests/real.sh "$GITHUB_REF_NAME"
+
+  publish:
+    needs: test
+    if: github.event_name != 'pull_request' && contains(fromJSON('["main", "dev"]'), github.ref_name)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    concurrency: hook-publish
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+      - name: Publish the image
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' hook/Cargo.toml | head -1)
+          image="ghcr.io/$GITHUB_REPOSITORY_OWNER/roselet-hook:$version"
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if docker manifest inspect "$image" > /dev/null 2>&1; then
+              echo "$image is already published"
+              exit 0
+          fi
+          docker buildx create --use
+          docker buildx build --push --provenance=false -t "$image" \
+              --platform linux/amd64,linux/arm64,linux/arm/v7 \
+              --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+              --label "org.opencontainers.image.version=$version" \
+              --label "org.opencontainers.image.licenses=MIT OR Apache-2.0" \
+              hook
+      - name: Anyone can download it
+        run: |
+          docker logout ghcr.io
+          docker manifest inspect "$IMAGE"

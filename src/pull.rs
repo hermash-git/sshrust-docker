@@ -285,6 +285,9 @@ impl DockerPlugin {
         if self.deploy_pull(id, data) {
             return Some(self.tab == crate::Tab::Containers);
         }
+        if self.hooks_pull(id, data) {
+            return Some(self.tab == crate::Tab::Compose);
+        }
         self.browse_pull(id, data)
             .then_some(self.tab == crate::Tab::Volumes)
     }

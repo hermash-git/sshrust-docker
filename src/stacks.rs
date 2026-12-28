@@ -376,7 +376,7 @@ impl DockerPlugin {
     /// Fichiers du dernier déploiement d'abord. Quand un outil change l'emplacement d'une stack,
     /// les conteneurs qu'il n'a pas recréés gardent l'ancien : `compose ls` donne alors les deux
     /// à la suite, comme si la stack avait deux fichiers.
-    fn file_sets(&self, project: &Project) -> Vec<Vec<String>> {
+    pub(crate) fn file_sets(&self, project: &Project) -> Vec<Vec<String>> {
         let mut mine: Vec<&Container> = self
             .containers
             .iter()
@@ -1307,6 +1307,9 @@ impl DockerPlugin {
     }
 
     pub(crate) fn stacks_view(&self) -> Vec<View> {
+        if self.hooks.is_open() {
+            return self.hooks_view();
+        }
         match &self.stacks.open {
             Some(stack) => self.stack_view(stack),
             None => self.stack_list(),
@@ -1355,15 +1358,26 @@ impl DockerPlugin {
     }
 
     fn stack_list(&self) -> Vec<View> {
+        let git = action(
+            "hooks-open",
+            Icon::Network,
+            self.tr("Git et webhooks", "Git and webhooks"),
+            ButtonStyle::Secondary,
+            false,
+        );
         if self.projects.is_empty() {
-            return vec![muted(if self.waiting.contains_key("list") {
+            let empty = muted(if self.waiting.contains_key("list") {
                 self.tr("Chargement…", "Loading…")
             } else {
                 self.tr(
                     "Aucune stack (ou `docker compose` absent du serveur).",
                     "No stack (or `docker compose` missing on the server).",
                 )
-            })];
+            });
+            return vec![View::Bar {
+                start: vec![empty],
+                end: vec![git],
+            }];
         }
         let column = |title: &str, width| GridColumn {
             title: title.into(),
@@ -1406,10 +1420,13 @@ impl DockerPlugin {
             }
         });
         vec![
-            muted(self.tr(
-                "Cliquez sur une stack pour modifier ses fichiers et la déployer.",
-                "Click a stack to change its files and deploy it.",
-            )),
+            View::Bar {
+                start: vec![muted(self.tr(
+                    "Cliquez sur une stack pour modifier ses fichiers et la déployer.",
+                    "Click a stack to change its files and deploy it.",
+                ))],
+                end: vec![git],
+            },
             card(vec![View::Grid {
                 id: "stacks".into(),
                 columns: vec![
@@ -1646,6 +1663,12 @@ impl DockerPlugin {
                     "stack-pull",
                     Icon::Download,
                     self.tr("Télécharger les images", "Pull images"),
+                    ButtonStyle::Secondary,
+                ),
+                act(
+                    "hooks-link",
+                    Icon::Network,
+                    self.tr("Git et webhook…", "Git and webhook…"),
                     ButtonStyle::Secondary,
                 ),
                 act(
@@ -2148,7 +2171,7 @@ impl DockerPlugin {
         ])
     }
 
-    fn when(&self, time: i64) -> String {
+    pub(crate) fn when(&self, time: i64) -> String {
         match &self.stacks.clock {
             Some(clock) if time > 0 => clock.describe(time, self.english),
             _ => "—".into(),

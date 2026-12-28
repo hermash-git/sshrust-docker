@@ -11,6 +11,7 @@ mod deploy;
 mod detail;
 mod form;
 mod history;
+mod hooks;
 mod images;
 mod lint;
 mod nav;
@@ -136,6 +137,8 @@ pub struct DockerPlugin {
     projects: Vec<Project>,
     /// Stack ouverte (fichiers, vérification, déploiement).
     stacks: stacks::Stacks,
+    /// Récepteur de webhooks et stacks reliées à un dépôt.
+    hooks: hooks::Hooks,
     detail: Option<Detail>,
     /// « Nouveau conteneur » ou « Modifier et recréer » ouvert.
     form: Option<Form>,
@@ -262,6 +265,7 @@ impl DockerPlugin {
             Tab::Compose => {
                 let mut requests: Vec<Request> = self.list_projects().into_iter().collect();
                 requests.extend(self.refresh_stack());
+                requests.extend(self.refresh_hooks());
                 if self.version.is_none() {
                     requests.extend(self.call("version", "GET", "/version".into()));
                 }
@@ -294,6 +298,7 @@ impl DockerPlugin {
         self.overview = overview::Overview::default();
         self.projects.clear();
         self.stacks = stacks::Stacks::default();
+        self.hooks = hooks::Hooks::default();
         self.trail.clear();
         self.detail = None;
         self.form = None;
@@ -345,6 +350,7 @@ impl DockerPlugin {
         if let Some(form) = &mut self.form {
             form.park();
         }
+        self.hooks.park();
         self.tab = tab;
         self.detail = None;
         self.notice = None;
@@ -373,6 +379,9 @@ impl DockerPlugin {
             }
         }
         if let Some(requests) = self.overview_ui(&event) {
+            return requests;
+        }
+        if let Some(requests) = self.hooks_ui(&event) {
             return requests;
         }
         if let Some(requests) = self.stack_ui(&event) {
@@ -482,6 +491,9 @@ impl DockerPlugin {
         if let Some(requests) = self.resource_reply(purpose, &json) {
             return requests;
         }
+        if let Some(requests) = self.hooks_read(purpose, &json) {
+            return requests;
+        }
         match purpose {
             "version" => {
                 self.version = Some(format!(
@@ -566,6 +578,7 @@ impl DockerPlugin {
         self.task_reply(id, reply)
             .or_else(|| self.update_reply(id, reply))
             .or_else(|| self.browse_reply(id, reply))
+            .or_else(|| self.hooks_reply(id, reply))
     }
 
     fn on_end(&mut self, id: &str, error: Option<String>) {
@@ -744,7 +757,9 @@ impl Plugin for DockerPlugin {
                 Vec::new()
             }
             Event::Stored { key, value } => {
-                self.history_read(&key, value.as_deref());
+                if !self.hook_address_read(&key, value.as_deref()) {
+                    self.history_read(&key, value.as_deref());
+                }
                 Vec::new()
             }
             Event::Ui(ui) => self.on_ui(ui),
@@ -781,6 +796,9 @@ impl Plugin for DockerPlugin {
                 place,
                 ..
             } => {
+                if let Some(requests) = self.hooks_env(&id, content.as_deref()) {
+                    return self.respond(requests);
+                }
                 if !self.stack_file(&id, content, version, place) {
                     return quiet(Vec::new());
                 }
@@ -816,7 +834,8 @@ impl Plugin for DockerPlugin {
                 let pulled = self
                     .pull_ended(&id, error.as_deref())
                     .or_else(|| self.deploy_pull_ended(&id, error.as_deref()))
-                    .or_else(|| self.browse_pull_ended(&id, error.as_deref()));
+                    .or_else(|| self.browse_pull_ended(&id, error.as_deref()))
+                    .or_else(|| self.hooks_pull_ended(&id, error.as_deref()));
                 if let Some(requests) = pulled {
                     return self.respond(requests);
                 }
@@ -840,6 +859,7 @@ impl Plugin for DockerPlugin {
                 }
             }
             Event::Timer { id } if id == deploy::TIMER => self.check_deploy(),
+            Event::Timer { id } if id == hooks::TIMER => self.hooks_timer(),
             Event::Timer { id } => self.on_timer(&id),
             Event::Refused { request, reason } => {
                 self.error = Some(format!("{request}: {reason}"));
