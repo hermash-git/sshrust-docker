@@ -1,4 +1,5 @@
-//! Webhooks `push` de GitHub (et de Gitea ou Forgejo, qui envoient les mêmes en-têtes).
+//! Webhooks `push` de GitHub (et de Gitea ou Forgejo, qui envoient les mêmes en-têtes) et de
+//! GitLab, qui envoie le secret lui-même.
 
 use hmac::{Hmac, KeyInit, Mac};
 use serde::Deserialize;
@@ -30,6 +31,20 @@ pub fn signer<'a>(hooks: &'a [Hook], signature: &[u8], body: &[u8]) -> Option<&'
             && Hmac::<Sha256>::new_from_slice(hook.secret.as_bytes()).is_ok_and(|mut mac| {
                 mac.update(body);
                 mac.verify_slice(signature).is_ok()
+            })
+    })
+}
+
+/// Stack qui a ce secret, donné tel quel par l'appelant. La comparaison passe par la même
+/// vérification que les signatures : sa durée ne dit rien du secret.
+pub fn owner<'a>(hooks: &'a [Hook], token: &str) -> Option<&'a Hook> {
+    hooks.iter().find(|hook| {
+        let mac = || Hmac::<Sha256>::new_from_slice(hook.secret.as_bytes()).ok();
+        !hook.secret.is_empty()
+            && mac().zip(mac()).is_some_and(|(mut given, mut wanted)| {
+                given.update(token.as_bytes());
+                wanted.update(hook.secret.as_bytes());
+                given.verify(&wanted.finalize().into_bytes()).is_ok()
             })
     })
 }
@@ -66,6 +81,7 @@ mod tests {
             every: 0,
             build: false,
             pull: false,
+            images: false,
             secret: secret.into(),
         }
     }
@@ -85,6 +101,15 @@ mod tests {
         assert!(signer(&[hook("web", "")], &signature, b"Hello, World!").is_none());
         for bad in ["", "sha256=", "sha1=75", &good[..70], "sha256=é"] {
             assert!(parse(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_plain_secret_finds_its_stack() {
+        let hooks = [hook("empty", ""), hook("web", "abc")];
+        assert_eq!(owner(&hooks, "abc").unwrap().project, "web");
+        for bad in ["", "ab", "abcd", "ABC"] {
+            assert!(owner(&hooks, bad).is_none(), "{bad}");
         }
     }
 

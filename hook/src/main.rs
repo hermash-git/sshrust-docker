@@ -6,11 +6,12 @@ use std::time::Duration;
 
 use roselet_hook::hooks::{self, Problem, Wanted};
 use roselet_hook::runs::{self, Trigger};
-use roselet_hook::{Settings, server};
+use roselet_hook::{Settings, deploy, keys, server};
 use serde_json::{Value, json};
 
 const HELP: &str = "\
-roselet-hook: redeploys Docker Compose stacks from Git, on a webhook or on a regular check
+roselet-hook: redeploys Docker Compose stacks from Git, or updates their images, on a
+webhook or on a regular check
 
   roselet-hook serve           start the server
   roselet-hook set             link a stack; settings in JSON in ROSELET_HOOK_INPUT, else on stdin
@@ -24,14 +25,21 @@ roselet-hook: redeploys Docker Compose stacks from Git, on a webhook or on a reg
   ROSELET_HOOK_DIR     its folder, at the SAME path on the server and in the container
                        (default: /opt/roselet-hook)
   ROSELET_HOOK_LISTEN  address and port (default: 0.0.0.0:8480)
+  ROSELET_HOOK_IMAGE   image holding this program, for the stacks without a repository
 
 Settings: {\"project\", \"repo\", \"branch\", \"files\": [], \"every\": minutes, \"build\", \"pull\", \"env\"}
+  repo: https://… or, for a private one, git@…: the answer then holds the key to add to it
+  without a repository: \"images\": true, and the full paths of the compose files on the server
 Answers are JSON. The server speaks plain HTTP: put it behind HTTPS.
 ";
 
 fn settings() -> Settings {
     let dir = std::env::var_os("ROSELET_HOOK_DIR").filter(|dir| !dir.is_empty());
-    Settings::new(dir.map_or_else(|| "/opt/roselet-hook".into(), PathBuf::from))
+    let mut settings = Settings::new(dir.map_or_else(|| "/opt/roselet-hook".into(), PathBuf::from));
+    if let Ok(image) = std::env::var("ROSELET_HOOK_IMAGE") {
+        settings.image = image;
+    }
+    settings
 }
 
 fn listen() -> Result<SocketAddr, String> {
@@ -115,8 +123,14 @@ fn set() -> Result<Value, Problem> {
     // Pas de détail de la lecture : le texte peut contenir le `.env`.
     let wanted: Wanted = serde_json::from_str(&input)
         .map_err(|_| Problem::Storage("the settings are not the expected JSON".into()))?;
-    let secret = hooks::set(&settings(), wanted)?;
-    Ok(json!({ "secret": secret }))
+    hooks::check(&wanted)?;
+    let settings = settings();
+    if wanted.images {
+        deploy::find_files(&settings, &wanted.files)?;
+    }
+    let project = wanted.project.clone();
+    let secret = hooks::set(&settings, wanted)?;
+    Ok(json!({ "secret": secret, "key": keys::public(&settings, &project) }))
 }
 
 fn list() -> Result<Value, Problem> {
@@ -133,6 +147,8 @@ fn list() -> Result<Value, Problem> {
                 "every": hook.every,
                 "build": hook.build,
                 "pull": hook.pull,
+                "images": hook.images,
+                "key": keys::public(&settings, &hook.project),
                 "waiting": runs::is_waiting(&settings, &hook.project),
                 "seen": runs::seen(&settings, &hook.project),
                 "last": last.map(|run| runs::Run { output: String::new(), ..run }),

@@ -37,6 +37,8 @@ pub enum State {
 #[serde(rename_all = "snake_case")]
 pub enum Step {
     Git,
+    /// Images d'une stack sans dépôt.
+    Pull,
     Compose,
 }
 
@@ -116,13 +118,13 @@ pub fn load(settings: &Settings, project: &str) -> Vec<Run> {
         .unwrap_or_default()
 }
 
-/// Range ce déploiement : à la place du même déjà rangé, sinon en tête. Un dépôt injoignable
-/// à chaque vérification ne remplit pas la liste.
+/// Range ce déploiement : à la place du même déjà rangé, sinon en tête. Un dépôt ou un registre
+/// injoignable à chaque vérification ne remplit pas la liste.
 pub fn save(settings: &Settings, project: &str, run: &Run) {
     let mut runs = load(settings, project);
     let again = |old: &Run| {
         let unread =
-            |r: &Run| r.by == Trigger::Check && r.state == State::Failed && r.step == Step::Git;
+            |r: &Run| r.by == Trigger::Check && r.state == State::Failed && r.step != Step::Compose;
         (old.at == run.at && old.by == run.by) || (unread(old) && unread(run))
     };
     match runs.first_mut() {

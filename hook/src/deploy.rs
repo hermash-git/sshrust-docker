@@ -2,6 +2,9 @@
 //!
 //! Seuls les fichiers suivis par Git sont remplacés : un `.env` ou un dossier de données créés
 //! dans le dossier de la stack restent en place.
+//!
+//! Une stack sans dépôt garde ses fichiers où ils sont : ses images sont téléchargées à nouveau
+//! et ses services en marche recréés si elles ont changé.
 
 use std::path::Path;
 use std::process::Stdio;
@@ -11,9 +14,9 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
-use crate::Settings;
-use crate::hooks::Hook;
+use crate::hooks::{Hook, Problem};
 use crate::runs::{self, MAX_OUTPUT, Run, State, Step, Trigger};
+use crate::{Settings, keys};
 
 const GIT_LIMIT: Duration = Duration::from_secs(5 * 60);
 /// Une image construite sur un petit serveur peut être longue.
@@ -151,8 +154,19 @@ async fn run(
     }
 }
 
-async fn git(settings: &Settings, folder: &Path, args: &[&str]) -> Result<String, String> {
+async fn git(
+    settings: &Settings,
+    hook: &Hook,
+    folder: &Path,
+    args: &[&str],
+) -> Result<String, String> {
     let mut command = command(Path::new("git"), folder);
+    if hook.is_ssh() {
+        command.env(
+            "GIT_SSH_COMMAND",
+            keys::ssh_command(settings, &hook.project),
+        );
+    }
     command
         // Le dossier peut appartenir à un autre utilisateur du serveur.
         .args(["-c", "safe.directory=*", "-c", "advice.detachedHead=false"])
@@ -176,7 +190,7 @@ async fn fetch(
 ) -> Result<(String, String), String> {
     std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     if !folder.join(".git").exists() {
-        git(settings, folder, &["init", "-q"]).await?;
+        git(settings, hook, folder, &["init", "-q"]).await?;
     }
     let branch = format!("refs/heads/{}", hook.branch);
     let fetch = ["fetch", "-q", "--depth", "1", "--no-tags", "--force", "--"];
@@ -184,10 +198,11 @@ async fn fetch(
         .into_iter()
         .chain([hook.repo.as_str(), &branch])
         .collect();
-    git(settings, folder, &args).await?;
-    let commit = git(settings, folder, &["rev-parse", "FETCH_HEAD"]).await?;
+    git(settings, hook, folder, &args).await?;
+    let commit = git(settings, hook, folder, &["rev-parse", "FETCH_HEAD"]).await?;
     let subject = git(
         settings,
+        hook,
         folder,
         &["log", "-1", "--format=%s", "FETCH_HEAD"],
     )
@@ -211,6 +226,159 @@ fn compose(settings: &Settings, hook: &Hook, folder: &Path) -> Command {
     command
 }
 
+/// `docker run` d'un conteneur qui voit les dossiers de ces fichiers, en lecture seule et au même
+/// chemin : Compose y retrouve les noms et les dossiers relatifs du serveur. Un dossier absent
+/// est une erreur, jamais créé.
+fn helper(files: &[String], image: &str, program: &str) -> Vec<String> {
+    let mut folders: Vec<&str> = Vec::new();
+    for file in files {
+        let folder = file.rsplit_once('/').map_or("", |(folder, _)| folder);
+        if !folder.is_empty() && !folders.contains(&folder) {
+            folders.push(folder);
+        }
+    }
+    let mut args: Vec<String> = ["run", "--rm", "--network", "none"]
+        .map(str::to_owned)
+        .into();
+    args.extend(["--security-opt".into(), "label=disable".into()]);
+    let socket = "/var/run/docker.sock";
+    args.extend([
+        "--mount".into(),
+        format!("type=bind,src={socket},dst={socket}"),
+    ]);
+    for folder in &folders {
+        let mount = format!("type=bind,src={folder},dst={folder},readonly");
+        args.extend(["--mount".into(), mount]);
+    }
+    if let Some(first) = folders.first() {
+        args.extend(["--workdir".into(), (*first).to_owned()]);
+    }
+    args.extend(["--entrypoint".into(), program.into(), image.into()]);
+    args
+}
+
+/// Ces fichiers sont-ils sur le serveur ? Un outil en conteneur peut avoir donné à Docker des
+/// chemins qui n'existent que chez lui.
+pub fn find_files(settings: &Settings, files: &[String]) -> Result<(), Problem> {
+    let script = "for f; do [ -r \"$f\" ] || { echo \"$f\"; exit 1; }; done";
+    let done = std::process::Command::new(&settings.docker)
+        .args(helper(files, &settings.image, "sh"))
+        .args(["-c", script, "sh"])
+        .args(files)
+        .stdin(Stdio::null())
+        .output()?;
+    if done.status.success() {
+        return Ok(());
+    }
+    let said = [done.stdout, done.stderr].concat();
+    let said = String::from_utf8_lossy(&said);
+    Err(Problem::Missing(said.trim().chars().take(300).collect()))
+}
+
+/// Services en marche de la stack, avec leur conteneur.
+async fn running(settings: &Settings, project: &str) -> Result<Vec<(String, String)>, String> {
+    let mut command = command(&settings.docker, &settings.dir);
+    let of_project = format!("label=com.docker.compose.project={project}");
+    command.args(["ps", "--filter", &of_project]);
+    // Pas les conteneurs lancés à la main par `docker compose run`.
+    command.args(["--filter", "label=com.docker.compose.oneoff=False"]);
+    let format = "{{.ID}} {{.Label \"com.docker.compose.service\"}}";
+    command.args(["--format", format]);
+    let (done, output) = run(command, GIT_LIMIT, |_| {}).await;
+    if !done {
+        return Err(output);
+    }
+    let is_service = |name: &str| {
+        name.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    };
+    let mut found: Vec<(String, String)> = output
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(id, service)| {
+            id.len() >= 12 && id.bytes().all(|b| b.is_ascii_hexdigit()) && is_service(service)
+        })
+        .map(|(id, service)| (service.to_owned(), id.to_owned()))
+        .collect();
+    found.sort();
+    Ok(found)
+}
+
+/// Télécharge les images des services en marche et recrée ceux dont l'image a changé. Un service
+/// arrêté le reste. Une vérification régulière qui ne change rien n'est pas notée.
+async fn update(settings: &Settings, hook: &Hook, by: Trigger) -> Option<Run> {
+    let started = Instant::now();
+    let mut run_now = Run::new(by);
+    run_now.step = Step::Pull;
+    let finish = |mut run: Run, state, output| {
+        run.state = state;
+        run.output = output;
+        run.seconds = started.elapsed().as_secs();
+        runs::save(settings, &hook.project, &run);
+        Some(run)
+    };
+    if by != Trigger::Check {
+        runs::save(settings, &hook.project, &run_now);
+    }
+    let before = match running(settings, &hook.project).await {
+        Ok(before) if !before.is_empty() => before,
+        // Arrêtée exprès : une vérification ne la relance pas.
+        Ok(_) if by == Trigger::Check => return None,
+        Ok(_) => {
+            let output = "no service of this stack is running: start it first".into();
+            return finish(run_now, State::Failed, output);
+        }
+        Err(output) => return finish(run_now, State::Failed, output),
+    };
+    let mut services: Vec<&str> = before.iter().map(|(service, _)| service.as_str()).collect();
+    services.dedup();
+    let compose = |words: &[&str]| {
+        let mut command = command(&settings.docker, &settings.dir);
+        command.args(helper(&hook.files, &settings.image, "docker"));
+        command.args(["compose", "-p", &hook.project]);
+        for file in &hook.files {
+            command.args(["-f", file]);
+        }
+        command.args(words).args(&services);
+        command
+    };
+    let mut all = String::new();
+    let steps: [(Step, &[&str]); 2] = [
+        (Step::Pull, &["pull", "--ignore-buildable"]),
+        (Step::Compose, &["up", "-d", "--no-deps"]),
+    ];
+    for (step, words) in steps {
+        run_now.step = step;
+        run_now.output.clone_from(&all);
+        if by != Trigger::Check {
+            runs::save(settings, &hook.project, &run_now);
+        }
+        let live = run_now.clone();
+        let (done, output) = run(compose(words), COMPOSE_LIMIT, |output| {
+            let run = Run {
+                output: format!("{}{output}", live.output),
+                seconds: started.elapsed().as_secs(),
+                ..live.clone()
+            };
+            if by != Trigger::Check {
+                runs::save(settings, &hook.project, &run);
+            }
+        })
+        .await;
+        all.push_str(&output);
+        if !done {
+            return finish(run_now, State::Failed, all);
+        }
+    }
+    let after = running(settings, &hook.project).await;
+    if by == Trigger::Check && after.is_ok_and(|after| after == before) {
+        return None;
+    }
+    finish(run_now, State::Done, all)
+}
+
 /// Ce commit est déjà en place : rien à faire. Une vérification régulière ne réessaie pas sans
 /// fin un commit qui échoue ; un nouveau webhook, si.
 fn is_done(settings: &Settings, hook: &Hook, by: Trigger, commit: &str) -> bool {
@@ -226,8 +394,11 @@ fn is_done(settings: &Settings, hook: &Hook, by: Trigger, commit: &str) -> bool 
     })
 }
 
-/// Déploie la stack. `None` : le dépôt n'a pas changé.
+/// Déploie la stack. `None` : rien n'a changé.
 pub async fn deploy(settings: &Settings, hook: &Hook, by: Trigger) -> Option<Run> {
+    if hook.images {
+        return update(settings, hook, by).await;
+    }
     let started = Instant::now();
     let mut run_now = Run::new(by);
     if by == Trigger::Manual {
@@ -250,7 +421,7 @@ pub async fn deploy(settings: &Settings, hook: &Hook, by: Trigger) -> Option<Run
         Err(output) => return finish(run_now, State::Failed, output),
     }
     let checkout = ["checkout", "-q", "--force", "--detach", "FETCH_HEAD"];
-    if let Err(output) = git(settings, &folder, &checkout).await {
+    if let Err(output) = git(settings, hook, &folder, &checkout).await {
         return finish(run_now, State::Failed, output);
     }
     run_now.step = Step::Compose;

@@ -11,15 +11,25 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod deploy;
 pub mod hooks;
+pub mod keys;
 pub mod runs;
 pub mod server;
 pub mod signature;
+
+const IMAGE: &str = concat!(
+    "ghcr.io/hermash-git/roselet-hook:",
+    env!("CARGO_PKG_VERSION")
+);
 
 /// Où tout est rangé et quels programmes sont lancés.
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub dir: PathBuf,
     pub docker: PathBuf,
+    pub ssh: PathBuf,
+    pub ssh_keygen: PathBuf,
+    /// Cette image : elle contient aussi `docker compose`, pour les stacks sans dépôt.
+    pub image: String,
     /// Protocoles permis à Git, séparés par `:`.
     pub protocols: String,
 }
@@ -29,7 +39,10 @@ impl Settings {
         Self {
             dir,
             docker: "docker".into(),
-            protocols: "https:http".into(),
+            ssh: "ssh".into(),
+            ssh_keygen: "ssh-keygen".into(),
+            image: IMAGE.into(),
+            protocols: "https:http:ssh".into(),
         }
     }
 

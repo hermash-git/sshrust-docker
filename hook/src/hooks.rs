@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Settings, write_private};
+use crate::{Settings, keys, write_private};
 
 /// Stacks reliées au plus.
 pub const MAX_HOOKS: usize = 50;
@@ -24,6 +24,8 @@ pub enum Problem {
     Every,
     TooMany,
     Unknown,
+    /// Fichiers compose d'une stack sans dépôt absents du serveur.
+    Missing(String),
     /// Réglages illisibles ou impossibles à écrire.
     Storage(String),
 }
@@ -40,6 +42,7 @@ impl Problem {
             Self::Every => "every",
             Self::TooMany => "too_many",
             Self::Unknown => "unknown",
+            Self::Missing(_) => "missing",
             Self::Storage(_) => "storage",
         }
     }
@@ -49,13 +52,14 @@ impl std::fmt::Display for Problem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Project => "invalid stack name",
-            Self::Repo => "the repository must be an http(s) address without a password",
+            Self::Repo => "the repository must be an https or ssh address without a password",
             Self::Branch => "invalid branch name",
             Self::File => "compose files are given by their path inside the repository",
             Self::Env => "the .env is too large or is not text",
             Self::Every => "the check is at most once a week (10080 minutes)",
             Self::TooMany => "too many stacks",
             Self::Unknown => "this stack is not linked to a repository",
+            Self::Missing(e) => return write!(f, "compose files not found on the server: {e}"),
             Self::Storage(reason) => return write!(f, "settings: {reason}"),
         })
     }
@@ -74,9 +78,11 @@ impl From<std::io::Error> for Problem {
 #[serde(deny_unknown_fields)]
 pub struct Wanted {
     pub project: String,
+    /// Vide avec `images`.
     pub repo: String,
     pub branch: String,
-    /// Fichiers compose dans le dépôt ; vide = celui que Compose trouve seul.
+    /// Fichiers compose dans le dépôt ; vide = celui que Compose trouve seul. Avec `images`,
+    /// leurs chemins complets sur le serveur.
     #[serde(default)]
     pub files: Vec<String>,
     /// Minutes entre deux vérifications du dépôt ; 0 = webhook seulement.
@@ -86,6 +92,10 @@ pub struct Wanted {
     pub build: bool,
     #[serde(default)]
     pub pull: bool,
+    /// Stack sans dépôt : ses images sont téléchargées à nouveau, ses fichiers restent où ils
+    /// sont.
+    #[serde(default)]
+    pub images: bool,
     /// Contenu du `.env` à poser à côté du fichier compose ; absent = ne pas y toucher.
     #[serde(default)]
     pub env: Option<String>,
@@ -100,6 +110,8 @@ pub struct Hook {
     pub every: u32,
     pub build: bool,
     pub pull: bool,
+    #[serde(default)]
+    pub images: bool,
     pub secret: String,
 }
 
@@ -117,11 +129,12 @@ impl std::fmt::Debug for Hook {
 impl Hook {
     /// Même dépôt, à l'écriture près.
     pub fn same_repo(&self, other: &Self) -> bool {
-        let plain = |repo: &str| {
-            let repo = repo.trim_end_matches('/');
-            repo.strip_suffix(".git").unwrap_or(repo).to_lowercase()
-        };
-        plain(&self.repo) == plain(&other.repo)
+        !self.images && !other.images && plain(&self.repo) == plain(&other.repo)
+    }
+
+    /// Dépôt lu par SSH, avec la clé de la stack.
+    pub fn is_ssh(&self) -> bool {
+        !self.images && ssh_parts(&self.repo).is_some()
     }
 
     /// `.env` lu par Compose : à côté du premier fichier.
@@ -140,18 +153,58 @@ pub fn is_project(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
+/// Serveur et chemin d'une adresse SSH : `git@hôte:chemin` ou `ssh://git@hôte:22/chemin`.
+fn ssh_parts(url: &str) -> Option<(&str, &str)> {
+    let (place, path) = match url.strip_prefix("ssh://") {
+        Some(rest) => rest.split_once('/')?,
+        None if url.contains("://") => return None,
+        None => url.split_once(':')?,
+    };
+    let (user, host) = place.split_once('@')?;
+    // Ni l'un ni l'autre ne peut passer pour une option de `ssh`.
+    let plain = |text: &str, more: &str| {
+        text.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && text
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || more.contains(c))
+    };
+    let port = if url.starts_with("ssh://") { ":" } else { "" };
+    (plain(user, "._-") && plain(host, &format!(".-{port}"))).then_some((host, path))
+}
+
+/// Le même dépôt s'écrit de plusieurs façons : `https://…`, `git@…:…`, `ssh://…`.
+fn plain(repo: &str) -> String {
+    let repo = match ssh_parts(repo) {
+        Some((host, path)) => {
+            let host = host.split_once(':').map_or(host, |(host, _)| host);
+            format!("{host}/{}", path.trim_start_matches('/'))
+        }
+        None => repo
+            .split_once("://")
+            .map_or(repo, |(_, rest)| rest)
+            .to_owned(),
+    };
+    let repo = repo.trim_end_matches('/');
+    repo.strip_suffix(".git").unwrap_or(repo).to_lowercase()
+}
+
 fn is_repo(url: &str) -> bool {
+    let safe = url.len() <= 500
+        && url.bytes().all(|b| b.is_ascii_graphic())
+        && !url.contains(['?', '#', '\\', '\'', '"']);
+    if let Some((_, path)) = ssh_parts(url) {
+        return safe && !path.is_empty() && !path.starts_with('-') && !path.contains('@');
+    }
     let Some((scheme, rest)) = url.split_once("://") else {
         return false;
     };
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
     matches!(scheme, "https" | "http")
-        && url.len() <= 500
-        && url.bytes().all(|b| b.is_ascii_graphic())
+        && safe
         && !host.is_empty()
         && !path.is_empty()
-        // Ni mot de passe dans l'adresse, ni reste ajouté après le chemin.
-        && !url.contains(['@', '?', '#', '\\', '\'', '"'])
+        // Pas de mot de passe dans l'adresse.
+        && !url.contains('@')
 }
 
 /// Règles de `git check-ref-format`, en plus strict.
@@ -179,6 +232,22 @@ fn is_file(path: &str) -> bool {
         && Path::new(path)
             .components()
             .all(|part| matches!(part, Component::Normal(name) if name != ".git"))
+}
+
+/// Fichier compose d'une stack sans dépôt : chemin complet sur le serveur, qui entre dans une
+/// option `--mount` de Docker.
+fn is_server_file(path: &str) -> bool {
+    path.len() <= 300
+        && (path.ends_with(".yml") || path.ends_with(".yaml"))
+        && path.starts_with('/')
+        && !path.contains([',', '"', '\\'])
+        && !path.chars().any(char::is_control)
+        && Path::new(path)
+            .components()
+            .skip(1)
+            .all(|part| matches!(part, Component::Normal(_)))
+        // Jamais la racine du serveur.
+        && Path::new(path).parent().is_some_and(|p| p != Path::new("/"))
 }
 
 fn new_secret() -> Result<String, Problem> {
@@ -214,15 +283,19 @@ fn change<T>(
     Ok(result)
 }
 
-/// Relie une stack, ou change ses réglages. Rend le secret seulement quand il vient d'être
-/// créé : il n'est plus montré ensuite.
-pub fn set(settings: &Settings, wanted: Wanted) -> Result<Option<String>, Problem> {
+pub fn check(wanted: &Wanted) -> Result<(), Problem> {
+    let images = wanted.images;
     let checks = [
         (is_project(&wanted.project), Problem::Project),
-        (is_repo(&wanted.repo), Problem::Repo),
-        (is_branch(&wanted.branch), Problem::Branch),
+        (images || is_repo(&wanted.repo), Problem::Repo),
+        (images || is_branch(&wanted.branch), Problem::Branch),
         (
-            wanted.files.len() <= MAX_FILES && wanted.files.iter().all(|f| is_file(f)),
+            wanted.files.len() <= MAX_FILES
+                && if images {
+                    !wanted.files.is_empty() && wanted.files.iter().all(|f| is_server_file(f))
+                } else {
+                    wanted.files.iter().all(|f| is_file(f))
+                },
             Problem::File,
         ),
         (wanted.every <= MAX_EVERY, Problem::Every),
@@ -234,10 +307,19 @@ pub fn set(settings: &Settings, wanted: Wanted) -> Result<Option<String>, Proble
             Problem::Env,
         ),
     ];
-    if let Some((_, problem)) = checks.into_iter().find(|(good, _)| !good) {
-        return Err(problem);
+    match checks.into_iter().find(|(good, _)| !good) {
+        Some((_, problem)) => Err(problem),
+        None => Ok(()),
     }
-    let env = wanted.env.clone();
+}
+
+/// Relie une stack, ou change ses réglages. Rend le secret seulement quand il vient d'être
+/// créé : il n'est plus montré ensuite.
+pub fn set(settings: &Settings, wanted: Wanted) -> Result<Option<String>, Problem> {
+    check(&wanted)?;
+    let images = wanted.images;
+    // Les fichiers d'une stack sans dépôt ne sont jamais touchés, son `.env` non plus.
+    let env = wanted.env.clone().filter(|_| !images);
     let (hook, secret) = change(settings, |hooks| {
         let old = hooks.iter().position(|h| h.project == wanted.project);
         let known = old.map(|i| hooks[i].secret.clone());
@@ -248,12 +330,13 @@ pub fn set(settings: &Settings, wanted: Wanted) -> Result<Option<String>, Proble
         };
         let hook = Hook {
             project: wanted.project,
-            repo: wanted.repo,
-            branch: wanted.branch,
+            repo: if images { String::new() } else { wanted.repo },
+            branch: if images { String::new() } else { wanted.branch },
             files: wanted.files,
             every: wanted.every,
             build: wanted.build,
             pull: wanted.pull,
+            images,
             secret: secret.clone(),
         };
         match old {
@@ -262,6 +345,11 @@ pub fn set(settings: &Settings, wanted: Wanted) -> Result<Option<String>, Proble
         }
         Ok((hook, known.is_none().then_some(secret)))
     })?;
+    if hook.is_ssh() {
+        keys::make(settings, &hook.project)?;
+    } else {
+        keys::forget(settings, &hook.project);
+    }
     if let Some(env) = env {
         let target = hook.env_path(&settings.checkout(&hook.project));
         write_private(&target, env.as_bytes())?;
@@ -291,6 +379,7 @@ pub fn remove(settings: &Settings, project: &str) -> Result<(), Problem> {
         Ok(())
     })?;
     crate::runs::forget(settings, project);
+    keys::forget(settings, project);
     Ok(())
 }
 
@@ -306,7 +395,12 @@ mod tests {
         for bad in ["", "-x", "Web", "a/b", "..", "a b", &"x".repeat(64)] {
             assert!(!is_project(bad), "{bad}");
         }
-        for good in ["https://github.com/a/b", "http://gitea.lan:3000/a/b.git"] {
+        for good in [
+            "https://github.com/a/b",
+            "http://gitea.lan:3000/a/b.git",
+            "git@github.com:a/b.git",
+            "ssh://git@gitlab.lan:2222/groupe/sous-groupe/b.git",
+        ] {
             assert!(is_repo(good), "{good}");
         }
         for bad in [
@@ -314,7 +408,15 @@ mod tests {
             "--upload-pack=x",
             "ext::sh -c id",
             "file:///etc",
-            "ssh://git@host/a",
+            "ssh://-oProxyCommand=id@host/a",
+            "ssh://git@-oProxyCommand=id/a",
+            "git@-x:a",
+            "-x@host:a",
+            "git@host:",
+            "git@host:-x",
+            "host:a/b",
+            "git@host:a b",
+            "git:pass@host:a",
             "https://user:pass@host/a",
             "https://host",
             "https://host/",
@@ -345,6 +447,18 @@ mod tests {
         ] {
             assert!(!is_file(bad), "{bad}");
         }
+        for good in ["/srv/web/compose.yml", "/opt/a b/docker-compose.yaml"] {
+            assert!(is_server_file(good), "{good}");
+        }
+        for bad in [
+            "compose.yml",
+            "/compose.yml",
+            "/srv/../etc/x.yml",
+            "/srv/a,dst=/etc/x.yml",
+            "/srv/web/.env",
+        ] {
+            assert!(!is_server_file(bad), "{bad}");
+        }
     }
 
     #[test]
@@ -357,11 +471,15 @@ mod tests {
             every: 0,
             build: false,
             pull: false,
+            images: false,
             secret: "motdepasse".into(),
         };
         let a = hook("https://github.com/Moi/App.git");
         assert!(a.same_repo(&hook("https://github.com/moi/app/")));
+        assert!(a.same_repo(&hook("git@github.com:moi/app.git")));
+        assert!(a.same_repo(&hook("ssh://git@github.com:22/moi/app")));
         assert!(!a.same_repo(&hook("https://github.com/moi/app2")));
+        assert!(!a.is_ssh() && hook("git@github.com:moi/app.git").is_ssh());
         assert!(!format!("{a:?}").contains("motdepasse"));
     }
 }

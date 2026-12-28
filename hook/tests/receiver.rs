@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use hmac::{Hmac, KeyInit, Mac};
 use roselet_hook::hooks::{self, Hook};
 use roselet_hook::runs::{self, Run, State, Step, Trigger};
-use roselet_hook::{Settings, deploy, server};
+use roselet_hook::{Settings, deploy, keys, server};
 
 /// Dossier effacé à la fin du test.
 struct Folder(PathBuf);
@@ -80,6 +80,7 @@ impl Folder {
             every: 0,
             build: true,
             pull: false,
+            images: false,
             secret: format!("secret-of-{project}"),
         }
     }
@@ -219,6 +220,131 @@ fn wait(what: &str, ready: impl Fn() -> bool) {
     }
 }
 
+/// Exécutable à la place d'un vrai programme.
+fn program(path: &Path, script: &str) {
+    std::fs::write(path, script).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[tokio::test]
+async fn a_private_repository_is_read_with_the_key_of_its_stack() {
+    let folder = Folder::new();
+    // Comme un serveur SSH : lance ici la commande demandée par Git, et note ses options.
+    let ssh = folder.0.join("ssh");
+    program(
+        &ssh,
+        "#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/ssh-calls\"\nfor last; do :; done\nexec sh -c \"$last\"\n",
+    );
+    let settings = Settings {
+        ssh,
+        protocols: "ssh".into(),
+        ..folder.settings()
+    };
+    folder.git(&["init", "-q"]);
+    folder.commit("app/compose.yaml", "services: {}\n", "privé");
+    let wanted = hooks::Wanted {
+        project: "web".into(),
+        repo: format!("ssh://git@example.org{}", folder.repo().display()),
+        branch: "main".into(),
+        files: vec!["app/compose.yaml".into()],
+        ..Default::default()
+    };
+    hooks::set(&settings, wanted.clone()).unwrap();
+    let key = keys::public(&settings, "web").unwrap();
+    assert!(key.starts_with("ssh-ed25519 "), "{key}");
+    let private = settings.dir.join("keys/web");
+    let mode = std::fs::metadata(&private).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    let hook = hooks::load(&settings).unwrap().remove(0);
+    let run = deploy_now(&settings, &hook, Trigger::Push).await.unwrap();
+    assert_eq!((run.state, run.subject.as_str()), (State::Done, "privé"));
+    let calls = std::fs::read_to_string(folder.0.join("ssh-calls")).unwrap();
+    assert!(
+        calls.contains(&format!("-i {}", private.display())),
+        "{calls}"
+    );
+    assert!(calls.contains("BatchMode=yes"), "{calls}");
+
+    // Même clé quand les réglages changent ; oubliée quand le dépôt redevient public.
+    hooks::set(&settings, wanted.clone()).unwrap();
+    assert_eq!(keys::public(&settings, "web").unwrap(), key);
+    let public = hooks::Wanted {
+        repo: "https://example.org/a/b".into(),
+        ..wanted
+    };
+    hooks::set(&settings, public).unwrap();
+    assert!(keys::public(&settings, "web").is_none() && !private.exists());
+}
+
+#[tokio::test]
+async fn images_are_updated_without_a_repository() {
+    let folder = Folder::new();
+    let settings = Settings {
+        image: "hook:test".into(),
+        ..folder.settings()
+    };
+    std::fs::create_dir_all(&settings.dir).unwrap();
+    let at = |name: &str| folder.0.join(name);
+    // `next` : conteneurs après la mise à jour.
+    program(
+        &settings.docker,
+        "#!/bin/sh\ncd \"$(dirname \"$0\")\"\n[ \"$1\" = ps ] && { cat ps; exit; }\necho \"$*\" >> calls\necho working\n[ -e broken ] && exit 1\ncase \"$*\" in *' up '*) [ ! -e next ] || mv next ps ;; esac\n",
+    );
+    let hook = Hook {
+        repo: String::new(),
+        branch: String::new(),
+        files: vec!["/srv/a b/compose.yaml".into(), "/srv/more/x.yml".into()],
+        images: true,
+        ..folder.hook("web")
+    };
+
+    // Arrêtée exprès : seul un appel ou le bouton s'en plaint.
+    std::fs::write(at("ps"), "").unwrap();
+    assert!(deploy_now(&settings, &hook, Trigger::Check).await.is_none());
+    let run = deploy_now(&settings, &hook, Trigger::Push).await.unwrap();
+    assert_eq!((run.state, run.step), (State::Failed, Step::Pull));
+    assert!(folder.calls().is_empty());
+
+    // Un nom qui passerait pour une option est ignoré.
+    std::fs::write(
+        at("ps"),
+        "aaaaaaaaaaaa web\nbbbbbbbbbbbb db\ncccccccccccc web\ndddddddddddd --all\n",
+    )
+    .unwrap();
+    assert!(deploy_now(&settings, &hook, Trigger::Check).await.is_none());
+    let helper = "run --rm --network none --security-opt label=disable \
+        --mount type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock \
+        --mount type=bind,src=/srv/a b,dst=/srv/a b,readonly \
+        --mount type=bind,src=/srv/more,dst=/srv/more,readonly \
+        --workdir /srv/a b --entrypoint docker hook:test \
+        compose -p web -f /srv/a b/compose.yaml -f /srv/more/x.yml";
+    assert_eq!(
+        folder.calls(),
+        [
+            format!("{helper} pull --ignore-buildable db web"),
+            format!("{helper} up -d --no-deps db web"),
+        ]
+    );
+    // Rien n'a changé : pas de ligne en plus dans l'historique.
+    assert_eq!(runs::load(&settings, "web").len(), 1);
+
+    std::fs::write(at("next"), "eeeeeeeeeeee web\nbbbbbbbbbbbb db\n").unwrap();
+    let run = deploy_now(&settings, &hook, Trigger::Check).await.unwrap();
+    assert_eq!((run.state, run.step), (State::Done, Step::Compose));
+    assert_eq!(run.output, "working\nworking\n");
+    assert!(deploy_now(&settings, &hook, Trigger::Push).await.is_some());
+
+    std::fs::write(at("broken"), "").unwrap();
+    for _ in 0..3 {
+        let run = deploy_now(&settings, &hook, Trigger::Check).await.unwrap();
+        assert_eq!((run.state, run.step), (State::Failed, Step::Pull));
+    }
+    assert_eq!(runs::load(&settings, "web").len(), 4);
+    let problem = deploy::find_files(&settings, &hook.files).unwrap_err();
+    assert_eq!(problem.code(), "missing");
+}
+
 #[test]
 fn one_address_serves_every_stack() {
     let folder = Folder::new();
@@ -234,7 +360,19 @@ fn one_address_serves_every_stack() {
         ..folder.hook("staging")
     };
     // `api` vient du même dépôt que `web` : un seul webhook suffit aux deux.
-    let hooks = [other, folder.hook("web"), folder.hook("api"), staging];
+    let pictures = Hook {
+        repo: String::new(),
+        branch: String::new(),
+        images: true,
+        ..folder.hook("pictures")
+    };
+    let hooks = [
+        other,
+        folder.hook("web"),
+        folder.hook("api"),
+        staging,
+        pictures,
+    ];
     save(&settings, &hooks);
 
     let (send, receive) = std::sync::mpsc::channel();
@@ -289,12 +427,46 @@ fn one_address_serves_every_stack() {
     assert!(runs::load(&settings, "other").is_empty());
     assert!(runs::load(&settings, "staging").is_empty());
 
+    // GitLab : le secret dans un en-tête, avec ses propres noms d'événements.
+    let gitlab = |event: &str, secret: &str| {
+        format!("X-Gitlab-Event: {event}\r\nX-Gitlab-Token: {secret}\r\n")
+    };
+    let headers = gitlab("Push Hook", "faux");
+    assert_eq!(post(address, "/", &headers, push), refused);
+    let headers = gitlab("Tag Push Hook", "secret-of-staging");
+    assert_eq!(post(address, "/", &headers, push), ok);
+    let pushed = br#"{"ref":"refs/heads/staging"}"#;
+    let headers = gitlab("Push Hook", "secret-of-staging");
+    assert_eq!(post(address, "/", &headers, pushed), accepted);
+    wait("gitlab", || !runs::load(&settings, "staging").is_empty());
+
+    // Appel simple : seulement pour une stack sans dépôt.
+    let bearer = |secret: &str| format!("Authorization: Bearer {secret}\r\n");
+    let bad = bearer("secret-of-web");
+    assert_eq!(post(address, "/", &bad, push), refused);
+    assert_eq!(post(address, "/?key=secret-of-web", "", push), refused);
+    assert_eq!(post(address, "/?key=", "", b""), refused);
+    assert!(runs::load(&settings, "pictures").is_empty());
+    let url = "/x?app=roselet&key=secret-of-pictures";
+    assert_eq!(post(address, url, "", b""), accepted);
+    let headers = bearer("secret-of-pictures");
+    assert_eq!(post(address, "/", &headers, b"{}"), accepted);
+    wait("pictures", || !runs::load(&settings, "pictures").is_empty());
+
     // Trop gros : refusé sans bloquer la suite.
     let huge = vec![b'x'; 6 * 1024 * 1024];
     let answer = post(address, "/", &signed("push", "secret-of-web", &huge), &huge);
     assert!(answer.is_empty() || answer.contains("413"), "{answer}");
+    let web = || {
+        folder
+            .calls()
+            .iter()
+            .filter(|c| c.contains("-p web"))
+            .count()
+    };
+    assert_eq!(web(), 1);
     runs::ask(&settings, "web", Trigger::Manual).unwrap();
-    wait("button", || folder.calls().len() == 3);
+    wait("button", || web() == 2);
 }
 
 /// Commandes lancées par le plugin.
@@ -320,10 +492,18 @@ fn the_commands_answer_in_json() {
     assert_eq!(run(&["set"], &wanted("ext::sh -c id"))["error"], "repo");
     assert_eq!(run(&["deploy", "web"], "")["error"], "unknown");
 
-    let secret = run(&["set"], &wanted("https://example.org/a/b"))["secret"].clone();
+    let answer = run(&["set"], &wanted("https://example.org/a/b"));
+    assert!(answer["key"].is_null());
+    let secret = answer["secret"].clone();
     assert_eq!(secret.as_str().unwrap().len(), 64);
     // Montré une seule fois, et gardé quand les réglages changent.
     assert!(run(&["set"], &wanted("https://example.org/a/c"))["secret"].is_null());
+    let answer = run(&["set"], &wanted("git@example.org:a/c.git"));
+    let key = answer["key"].clone();
+    assert!(key.as_str().unwrap().starts_with("ssh-ed25519 "));
+    assert!(answer["secret"].is_null());
+    assert_eq!(run(&["list"], "")["stacks"][0]["key"], key);
+    run(&["set"], &wanted("https://example.org/a/c"));
     let list = run(&["list"], "");
     assert_eq!(list["stacks"][0]["repo"], "https://example.org/a/c");
     assert!(list["stacks"][0]["last"].is_null());

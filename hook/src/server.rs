@@ -17,6 +17,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Sleep;
 
+use crate::hooks::Hook;
 use crate::runs::{self, Trigger};
 use crate::{Settings, deploy, hooks, signature};
 
@@ -117,6 +118,43 @@ impl AsyncWrite for Visit {
     }
 }
 
+/// Ce qui prouve que l'appel vient de quelqu'un qui connaît le secret d'une stack.
+enum Proof {
+    /// GitHub, Gitea, Forgejo : le corps est signé.
+    Signature(Vec<u8>),
+    /// GitLab : le secret dans un en-tête.
+    GitLab(String),
+    /// Appel simple, pour une stack sans dépôt : `Authorization: Bearer …` ou `?key=…`, car un
+    /// registre ne sait souvent appeler qu'une adresse.
+    Key(String),
+}
+
+impl Proof {
+    fn of(headers: &HeaderMap, query: Option<&str>) -> Option<Self> {
+        if let Some(signature) = text(headers, "x-hub-signature-256") {
+            return signature::parse(signature).map(Self::Signature);
+        }
+        if let Some(token) = text(headers, "x-gitlab-token") {
+            return Some(Self::GitLab(token.to_owned()));
+        }
+        let bearer = text(headers, "authorization").and_then(|a| a.strip_prefix("Bearer "));
+        if let Some(key) = bearer {
+            return Some(Self::Key(key.trim().to_owned()));
+        }
+        let (_, key) = form_urlencoded::parse(query?.as_bytes()).find(|(name, _)| name == "key")?;
+        Some(Self::Key(key.into_owned()))
+    }
+
+    fn stack<'a>(&self, known: &'a [Hook], body: &[u8]) -> Option<&'a Hook> {
+        match self {
+            Self::Signature(signature) => signature::signer(known, signature, body),
+            Self::GitLab(token) => signature::owner(known, token),
+            // Une clé dans une adresse finit dans des journaux : elle ne déploie jamais un dépôt.
+            Self::Key(key) => signature::owner(known, key).filter(|hook| hook.images),
+        }
+    }
+}
+
 type Reply = (StatusCode, &'static str);
 
 const REFUSED: Reply = (StatusCode::FORBIDDEN, "refused\n");
@@ -140,11 +178,15 @@ async fn answer(State(shared): State<Arc<Shared>>, request: Request<Body>) -> Re
 async fn receive(shared: &Arc<Shared>, request: Request<Body>) -> Reply {
     let (parts, body) = request.into_parts();
     let header = |name: &str| text(&parts.headers, name);
-    let Some(signature) = header("x-hub-signature-256").and_then(signature::parse) else {
+    let Some(proof) = Proof::of(&parts.headers, parts.uri.query()) else {
         shared.refuse("no signature");
         return REFUSED;
     };
-    let event = header("x-github-event").unwrap_or_default().to_owned();
+    let event = match &proof {
+        Proof::GitLab(_) => header("x-gitlab-event"),
+        _ => header("x-github-event"),
+    };
+    let event = event.unwrap_or_default().to_owned();
     let Ok(_turn) = shared.reading.try_acquire() else {
         return (StatusCode::SERVICE_UNAVAILABLE, "busy\n");
     };
@@ -154,7 +196,7 @@ async fn receive(shared: &Arc<Shared>, request: Request<Body>) -> Reply {
     };
     let shared = shared.clone();
     // Lecture de fichiers et calcul : hors du fil qui répond aux autres.
-    tokio::task::spawn_blocking(move || accept(&shared, &signature, &event, &body))
+    tokio::task::spawn_blocking(move || accept(&shared, &proof, &event, &body))
         .await
         .unwrap_or((StatusCode::INTERNAL_SERVER_ERROR, "error\n"))
 }
@@ -163,7 +205,7 @@ fn text<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name)?.to_str().ok()
 }
 
-fn accept(shared: &Shared, signature: &[u8], event: &str, body: &[u8]) -> Reply {
+fn accept(shared: &Shared, proof: &Proof, event: &str, body: &[u8]) -> Reply {
     let settings = &shared.settings;
     let known = match hooks::load(settings) {
         Ok(known) => known,
@@ -172,12 +214,22 @@ fn accept(shared: &Shared, signature: &[u8], event: &str, body: &[u8]) -> Reply 
             return (StatusCode::INTERNAL_SERVER_ERROR, "error\n");
         }
     };
-    let Some(signer) = signature::signer(&known, signature, body) else {
+    let Some(signer) = proof.stack(&known, body) else {
         shared.refuse("wrong secret");
         return REFUSED;
     };
     runs::saw(settings, &signer.project);
-    if event != "push" {
+    if signer.images && event != "ping" {
+        // Image publiée, fin d'une construction… : peu importe qui appelle et pourquoi.
+        return match runs::ask(settings, &signer.project, Trigger::Push) {
+            Ok(()) => (StatusCode::ACCEPTED, "updating\n"),
+            Err(e) => {
+                eprintln!("{}: {e}", signer.project);
+                (StatusCode::INTERNAL_SERVER_ERROR, "error\n")
+            }
+        };
+    }
+    if !matches!(event, "push" | "Push Hook") {
         return (StatusCode::OK, "ok\n");
     }
     let Some(branch) = signature::pushed_branch(body) else {
