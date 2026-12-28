@@ -20,8 +20,18 @@ clean() {
     docker network rm "${stack}_default" "${plain}_default" "$network" >/dev/null 2>&1 || true
     docker run --rm -v /opt:/opt busybox:1.37 rm -rf "$dir" || true
 }
-trap 'status=$?; [ $status = 0 ] || docker logs "$name" || true; clean; exit $status' EXIT
-fail() { echo "FAILED: $1"; exit 1; }
+# What went wrong is shown on the page of the run, readable without an account.
+explain() {
+    for container in "$name" "$sshd"; do
+        docker logs "$container" 2>&1 | tail -n 15 | sed "s/^/$container: /" || true
+    done
+    { cat "$log"; docker logs "$name" 2>&1; docker logs "$sshd" 2>&1; } | tail -n 40 |
+        sed 's/%/%25/g' | awk '{ printf "%s%%0A", $0 } END { print "" }' | sed 's/^/::error::/'
+}
+log=$(mktemp)
+trap 'status=$?; [ $status = 0 ] || explain; clean; exit $status' EXIT
+step() { echo "== $1" | tee -a "$log"; }
+fail() { echo "FAILED: $1" | tee -a "$log"; exit 1; }
 hook() { docker exec "$name" roselet-hook "$@"; }
 
 # finished <stack>: waits for the end of its last deployment.
@@ -33,7 +43,7 @@ finished() {
         esac
     done
     hook runs "$1" | grep -o '"state":"[a-z]*"' | head -1 | grep -q done || {
-        hook runs "$1"
+        hook runs "$1" | tee -a "$log"
         fail "deployment of $1"
     }
 }
@@ -57,6 +67,7 @@ case $answer in
     *) fail "answer through the API: $answer" ;;
 esac
 
+step "public repository"
 settings='{"project":"'$stack'","repo":"https://github.com/hermash-git/sshrust-docker","branch":"'$branch'","files":["hook/tests/stack/compose.yaml"],"env":"MESSAGE=hello\n"}'
 secret=$(docker exec -e ROSELET_HOOK_INPUT="$settings" "$name" roselet-hook set |
     sed -n 's/.*"secret":"\([0-9a-f]*\)".*/\1/p')
@@ -80,6 +91,7 @@ message=$(docker exec "$stack-web-1" printenv MESSAGE)
 [ "$message" = hello ] || fail ".env: $message"
 docker compose ls | grep -q "$dir/stacks/$stack/hook/tests/stack/compose.yaml" || fail "compose ls"
 # A private repository, read over SSH from a real server with the key of the stack.
+step "private repository"
 settings='{"project":"'$stack'","repo":"ssh://git@'$sshd'/srv/try.git","branch":"main","files":["compose.yaml"]}'
 key=$(docker exec -e ROSELET_HOOK_INPUT="$settings" "$name" roselet-hook set |
     sed -n 's/.*"key":"\(ssh-ed25519 [^"]*\)".*/\1/p')
@@ -104,11 +116,13 @@ finished "$stack"
 hook runs "$stack" | grep -q '"subject":"private"' || fail "private repository"
 
 # GitLab sends the secret itself.
+step "GitLab"
 code=$(curl -s -o /dev/null -w '%{http_code}' -H 'X-Gitlab-Event: Push Hook' \
     -H "X-Gitlab-Token: $secret" --data-raw '{"ref":"refs/heads/main"}' "$address/")
 [ "$code" = 202 ] || fail "GitLab: $code"
 
 # A stack without a repository: only its images are updated, and only what runs is replaced.
+step "images: registry"
 docker run -d --name "$registry" -p 127.0.0.1:15000:5000 registry:2
 publish() {
     printf 'FROM busybox:1.37\nENV VERSION=%s\nCMD ["sleep", "9999"]\n' "$1" |
@@ -132,8 +146,10 @@ helper() {
     docker run --rm -v "$dir:$dir" -v /var/run/docker.sock:/var/run/docker.sock \
         --entrypoint docker roselet-hook:test compose -p "$plain" -f "$dir/a b/compose.yaml" "$@"
 }
-helper up -d
+step "images: stack"
+helper up -d 2>&1 | tee -a "$log"
 helper stop off
+step "images: link"
 link() {
     docker exec -e ROSELET_HOOK_INPUT='{"project":"'$plain'","repo":"","branch":"","images":true,"files":["'"$1"'"]}' \
         "$name" roselet-hook set || true
@@ -144,10 +160,12 @@ case $(link "$dir/nowhere/compose.yaml") in
 esac
 secret=$(link "$dir/a b/compose.yaml" | sed -n 's/.*"secret":"\([0-9a-f]*\)".*/\1/p')
 [ ${#secret} = 64 ] || fail "no secret for the images"
+step "images: nothing new"
 before=$(docker inspect -f '{{.Id}}' "$plain-web-1")
 hook deploy "$plain"
 finished "$plain"
 [ "$(docker inspect -f '{{.Id}}' "$plain-web-1")" = "$before" ] || fail "replaced for nothing"
+step "images: new version"
 publish 2
 code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$address/x?app=roselet&key=$secret")
 [ "$code" = 202 ] || fail "simple call: $code"
