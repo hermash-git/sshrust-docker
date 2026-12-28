@@ -245,9 +245,9 @@ fn linking_a_running_stack_warns_copies_its_env_and_shows_the_secret_once() {
     );
     assert!(enabled(&read));
 
-    input(&mut plugin, "hook:repo", "git@github.com:moi/site.git");
+    input(&mut plugin, "hook:repo", "github.com/moi/site");
     let refused = click(&mut plugin, "hook-link-save");
-    assert!(refused.requests.is_empty() && page(&refused).contains("https publique"));
+    assert!(refused.requests.is_empty() && page(&refused).contains("adresse sans mot de passe"));
     input(&mut plugin, "hook:repo", "https://github.com/moi/site");
     let env = click(&mut plugin, "hook-link-save");
     let Some(Request::StackRead { id, file, .. }) = env.requests.first() else {
@@ -277,6 +277,110 @@ fn linking_a_running_stack_warns_copies_its_env_and_shows_the_secret_once() {
     let back = click(&mut plugin, "hook-back");
     assert!(!page(&back).contains(SECRET));
     assert!(plugin.hooks.reveal.is_none(), "oublié");
+}
+
+fn toggle(plugin: &mut DockerPlugin, id: &str, value: bool) -> Response {
+    let id = id.into();
+    ui(plugin, UiEvent::Toggle { id, value })
+}
+
+fn sent(response: &Response) -> Value {
+    let config = body(response, "/containers/r1/exec");
+    let text = config["Env"][0].as_str().unwrap();
+    serde_json::from_str(text.strip_prefix("ROSELET_HOOK_INPUT=").unwrap()).unwrap()
+}
+
+#[test]
+fn a_private_repository_gives_its_key_then_its_webhook() {
+    const KEY: &str = "ssh-ed25519 AAAAC3 roselet-hook perso";
+    let (mut plugin, _) = ready("done");
+    click(&mut plugin, "hook-link");
+    input(&mut plugin, "hook:name", "perso");
+    toggle(&mut plugin, "hook:private", true);
+    // Adresse copiée du navigateur après avoir coché la case.
+    input(&mut plugin, "hook:repo", "https://gitlab.com/moi/perso");
+    let set = click(&mut plugin, "hook-link-save");
+    assert_eq!(sent(&set)["repo"], "git@gitlab.com:moi/perso.git");
+    let said = json!({ "secret": SECRET, "key": KEY }).to_string();
+    let shown = page(&run(&mut plugin, &set, &said));
+    assert!(shown.contains(KEY) && shown.contains(SECRET));
+    assert!(shown.contains("https://gitlab.com/moi/perso/-/settings/repository"));
+    assert!(shown.contains("https://gitlab.com/moi/perso/-/hooks"));
+    assert!(shown.contains("Secret token") && !shown.contains("Payload URL"));
+
+    // La clé se retrouve dans les réglages ; décocher rend l'adresse publique.
+    let back = click(&mut plugin, "hook-back");
+    let mut list: Value = serde_json::from_str(&stack("done")).unwrap();
+    list["stacks"][0]["repo"] = json!("git@github.com:moi/blog.git");
+    list["stacks"][0]["key"] = json!(KEY);
+    let shown = found(&mut plugin, &back, IMAGE, &list.to_string());
+    assert!(page(&shown).contains("dépôt privé") && !page(&shown).contains(KEY));
+    let edit = page(&click(&mut plugin, "hook-edit:blog"));
+    assert!(edit.contains(KEY) && edit.contains("github.com/moi/blog/settings/keys/new"));
+    let public = page(&toggle(&mut plugin, "hook:private", false));
+    assert!(public.contains("https://github.com/moi/blog\""), "{public}");
+    toggle(&mut plugin, "hook:private", true);
+    let set = click(&mut plugin, "hook-link-save");
+    // Même clé, pas de nouveau secret : rien à copier.
+    let said = json!({ "secret": null, "key": KEY }).to_string();
+    let shown = run(&mut plugin, &set, &said);
+    assert!(plugin.hooks.reveal.is_none() && page(&shown).contains("Réglages enregistrés"));
+}
+
+#[test]
+fn a_stack_without_git_only_gets_its_images_updated() {
+    let (mut plugin, _) = ready("done");
+    // Pour une stack en place seulement.
+    assert!(!page(&click(&mut plugin, "hook-link")).contains("hook:source"));
+    select(&mut plugin, "hook:stack", "site");
+    let images = plugin.source_label(true);
+    let shown = page(&select(&mut plugin, "hook:source", images));
+    assert!(shown.contains("/srv/site/compose.yml"));
+    for hidden in [
+        "hook:repo",
+        "hook:branch",
+        "hook:env",
+        "hook:build",
+        "5 min",
+    ] {
+        assert!(!shown.contains(hidden), "{hidden}");
+    }
+    input(
+        &mut plugin,
+        "hook:address",
+        "https://exemple.fr/?app=roselet",
+    );
+    let set = click(&mut plugin, "hook-link-save");
+    let settings = sent(&set);
+    assert_eq!(settings["images"], true);
+    assert_eq!(settings["files"], json!(["/srv/site/compose.yml"]));
+    assert!(settings.get("env").is_none());
+
+    // Fichiers gardés dans le conteneur d'un autre outil.
+    let refused = run(
+        &mut plugin,
+        &set,
+        r#"{"error":"missing","detail":"/x.yml"}"#,
+    );
+    assert!(page(&refused).contains("reliez la stack à un dépôt Git"));
+    assert!(plugin.hooks.link.is_some(), "le formulaire reste");
+    let set = click(&mut plugin, "hook-link-save");
+    let said = json!({ "secret": SECRET, "key": null }).to_string();
+    let shown = page(&run(&mut plugin, &set, &said));
+    assert!(shown.contains(&format!("https://exemple.fr/?app=roselet&key={SECRET}")));
+    assert!(shown.contains("Authorization: Bearer") && !shown.contains("Payload URL"));
+}
+
+#[test]
+fn an_old_receiver_is_updated_before_linking() {
+    let mut plugin = tab();
+    let open = click(&mut plugin, "hooks-open");
+    found(&mut plugin, &open, "x/roselet-hook:0.1.0", &stack("done"));
+    for id in ["hook-link", "hook-edit:blog"] {
+        let shown = click(&mut plugin, id);
+        assert!(plugin.hooks.link.is_none(), "{id}");
+        assert!(page(&shown).contains("récepteur à jour"), "{id}");
+    }
 }
 
 #[test]

@@ -1,10 +1,11 @@
 //! « Git et webhooks » : installer le récepteur (`hook/` de ce dépôt) sur le serveur, lui relier
-//! des stacks et suivre ses déploiements. Le récepteur est un conteneur reconnu à son étiquette ;
+//! des stacks (à un dépôt Git, ou pour leurs images seulement) et suivre ses déploiements. Le récepteur est un conteneur reconnu à son étiquette ;
 //! ses réglages sont dans son dossier du serveur, donc le remplacer ne perd rien.
 //!
 //! On lui parle par `docker exec` : ses commandes répondent en JSON. Le secret d'un webhook
 //! n'est donné qu'à sa création ; il reste en mémoire le temps d'être copié, jamais ailleurs.
 
+mod address;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -25,7 +26,7 @@ use crate::{
 
 pub(crate) const TIMER: &str = "hooks";
 /// Version précise : la même image pour tous, jamais remplacée sans que l'utilisateur le demande.
-const IMAGE: &str = "ghcr.io/hermash-git/roselet-hook:0.1.0";
+const IMAGE: &str = "ghcr.io/hermash-git/roselet-hook:0.2.0";
 const LABEL: &str = "roselet.hook";
 const NAME: &str = "roselet-hook";
 const FOLDER: &str = "/opt/roselet-hook";
@@ -37,6 +38,8 @@ const SLOW: u32 = 30;
 const MAX_INPUT: usize = 120 * 1024;
 /// Vérifications proposées, en minutes.
 const EVERY: [u32; 6] = [0, 5, 15, 60, 360, 1440];
+/// Un registre public limite le nombre de téléchargements : pas plus souvent pour des images.
+const IMAGES_EVERY: u32 = 60;
 /// Dossiers montés montrés au plus.
 const MAX_BINDS: usize = 12;
 
@@ -113,7 +116,7 @@ impl Run {
     }
 }
 
-/// Stack reliée à un dépôt.
+/// Stack reliée au récepteur.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Linked {
     project: String,
@@ -123,6 +126,10 @@ struct Linked {
     every: u32,
     build: bool,
     pull: bool,
+    /// Sans dépôt : seules ses images sont mises à jour.
+    images: bool,
+    /// Clé publique à ajouter au dépôt privé.
+    key: Option<String>,
     /// Un déploiement est demandé, pas encore commencé.
     waiting: bool,
     /// Dernier webhook accepté.
@@ -147,6 +154,8 @@ impl Linked {
             every: json["every"].as_u64().unwrap_or(0).try_into().unwrap_or(0),
             build: json["build"] == true,
             pull: json["pull"] == true,
+            images: json["images"] == true,
+            key: json["key"].as_str().map(str::to_owned),
             waiting: json["waiting"] == true,
             seen: json["seen"].as_i64().unwrap_or(0),
             last: Run::read(&json["last"]),
@@ -213,6 +222,12 @@ struct Link {
     /// Stack en place choisie ; `None` = nouvelle.
     stack: Option<String>,
     name: Field,
+    /// Mettre à jour les images d'une stack en place, sans dépôt.
+    images: bool,
+    /// Fichiers compose sur le serveur, avec `images`.
+    paths: Vec<String>,
+    /// Dépôt lu avec une clé SSH.
+    private: bool,
     repo: Field,
     branch: Field,
     files: Field,
@@ -228,12 +243,15 @@ struct Link {
     understood: bool,
 }
 
-/// Secret à copier dans le dépôt, montré une seule fois.
+/// Ce qu'il faut copier dans le dépôt. Le secret n'est montré qu'une fois.
 #[derive(Debug)]
 struct Reveal {
     project: String,
+    /// Vide = stack sans dépôt.
     repo: String,
-    secret: String,
+    secret: Option<String>,
+    /// Clé publique, si elle vient d'être créée.
+    key: Option<String>,
 }
 
 #[derive(Debug)]
@@ -333,31 +351,6 @@ fn is_folder(path: &str) -> bool {
         && !path.contains([':', '\\', '"'])
         && !path.chars().any(char::is_control)
         && !path.split('/').any(|part| part == ".." || part == ".")
-}
-
-/// Adresse d'un dépôt public ; le récepteur vérifie le reste.
-fn is_repo(url: &str) -> bool {
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"));
-    rest.and_then(|r| r.split_once('/'))
-        .is_some_and(|(host, path)| !host.is_empty() && !path.is_empty())
-        && !url.contains(['@', '?', '#', ' '])
-}
-
-/// Page « Add webhook » du dépôt, pour GitHub.
-fn github_page(repo: &str) -> Option<String> {
-    let path = repo.strip_prefix("https://github.com/")?;
-    let path = path.trim_end_matches('/');
-    let path = path.strip_suffix(".git").unwrap_or(path);
-    Some(format!("https://github.com/{path}/settings/hooks/new"))
-}
-
-/// `https://github.com/moi/site.git` → `github.com/moi/site`.
-fn plain_repo(repo: &str) -> &str {
-    let repo = repo.split_once("://").map_or(repo, |(_, rest)| rest);
-    let repo = repo.trim_end_matches('/');
-    repo.strip_suffix(".git").unwrap_or(repo)
 }
 
 /// Le conteneur du récepteur. Le dossier garde le même chemin dedans et dehors : `./config` d'un
@@ -790,10 +783,22 @@ impl DockerPlugin {
                 "Stack name: lowercase letters, digits, \u{201c}-\u{201d} and \u{201c}_\u{201d}, 63 at most.",
             ),
             "repo" => self.tr(
-                "Dépôt : une adresse https publique, sans mot de passe, comme https://github.com/moi/mon-site.",
-                "Repository: a public https address without a password, such as https://github.com/me/my-site.",
+                "Dépôt : une adresse sans mot de passe, comme https://github.com/moi/mon-site ou git@github.com:moi/mon-site.git.",
+                "Repository: an address without a password, such as https://github.com/me/my-site or git@github.com:me/my-site.git.",
             ),
             "branch" => self.tr("Nom de branche invalide.", "Invalid branch name."),
+            "missing" => return format!(
+                "{} {}",
+                self.tr(
+                    "Les fichiers compose de cette stack ne sont pas sur le serveur : l'outil qui l'a créée les garde sans doute dans son conteneur. Utilisez son propre webhook, ou reliez la stack à un dépôt Git.",
+                    "The compose files of this stack are not on the server: the tool that made it probably keeps them in its container. Use its own webhook, or link the stack to a Git repository.",
+                ),
+                detail.chars().take(300).collect::<String>()
+            ),
+            "file" if self.hooks.link.as_ref().is_some_and(|l| l.images) => self.tr(
+                "Les fichiers compose de cette stack ne peuvent pas être utilisés : il faut leur chemin complet, en .yml ou .yaml, dans un dossier du serveur.",
+                "The compose files of this stack cannot be used: they need a full path, ending in .yml or .yaml, in a folder of the server.",
+            ),
             "file" => self.tr(
                 "Fichiers compose : leur chemin dans le dépôt, en .yml ou .yaml.",
                 "Compose files: their path inside the repository, ending in .yml or .yaml.",
@@ -864,28 +869,32 @@ impl DockerPlugin {
             }
             Command::Renew(project) => {
                 let repo = self.hooks.linked(&project).map(|s| s.repo.clone());
-                self.reveal(project, repo.unwrap_or_default(), &json);
+                self.hooks.reveal = Some(Reveal {
+                    project,
+                    repo: repo.unwrap_or_default(),
+                    secret: json["secret"].as_str().map(str::to_owned),
+                    key: None,
+                });
                 self.hook_step(Step::Look)
             }
             Command::Set(project, _) => {
-                let link = self.hooks.link.take();
-                let repo = link.map(|l| l.repo.get().to_owned()).unwrap_or_default();
-                if json["secret"].is_string() {
-                    self.reveal(project, repo, &json);
+                let link = self.hooks.link.take().filter(|l| !l.images);
+                let old = self.hooks.linked(&project).and_then(|s| s.key.clone());
+                let key = json["key"].as_str().map(str::to_owned);
+                let reveal = Reveal {
+                    project,
+                    repo: link.map(|l| l.repo.get().to_owned()).unwrap_or_default(),
+                    secret: json["secret"].as_str().map(str::to_owned),
+                    key: key.filter(|key| old.as_ref() != Some(key)),
+                };
+                if reveal.secret.is_some() || reveal.key.is_some() {
+                    self.hooks.reveal = Some(reveal);
                 } else {
                     self.notice = Some(self.tr("Réglages enregistrés.", "Settings saved.").into());
                 }
                 self.hook_step(Step::Look)
             }
         }
-    }
-
-    fn reveal(&mut self, project: String, repo: String, json: &Value) {
-        self.hooks.reveal = Some(Reveal {
-            project,
-            repo,
-            secret: json["secret"].as_str().unwrap_or_default().to_owned(),
-        });
     }
 
     /// Venu de la page d'une stack : ses réglages si elle est reliée, sinon le formulaire.
@@ -896,7 +905,25 @@ impl DockerPlugin {
         }
     }
 
+    /// Fichiers compose d'une stack en place, tels que Docker les donne.
+    fn image_files(&self, project: &str) -> Option<Vec<String>> {
+        let project = self.projects.iter().find(|p| p.name == project)?;
+        let files = self.file_sets(project).into_iter().next()?;
+        (!files.is_empty()).then_some(files)
+    }
+
     fn open_link(&mut self, project: Option<String>) -> Vec<Request> {
+        // Un récepteur plus ancien ne connaît pas tous ces réglages.
+        if self.hooks.found().is_some_and(|r| r.image != IMAGE) {
+            self.error = Some(
+                self.tr(
+                    "Mettez d'abord le récepteur à jour, avec le bouton plus bas.",
+                    "Update the receiver first, with the button below.",
+                )
+                .into(),
+            );
+            return Vec::new();
+        }
         let known = project.as_ref().and_then(|p| self.hooks.linked(p)).cloned();
         self.seq += 1;
         let field = |text: &str| Field::new(text);
@@ -905,6 +932,11 @@ impl DockerPlugin {
                 edit: true,
                 stack: None,
                 name: field(&stack.project),
+                images: stack.images,
+                paths: self
+                    .image_files(&stack.project)
+                    .unwrap_or_else(|| stack.files.clone()),
+                private: address::is_ssh(&stack.repo),
                 repo: field(&stack.repo),
                 branch: field(&stack.branch),
                 files: field(&stack.files.join(", ")),
@@ -921,6 +953,9 @@ impl DockerPlugin {
                 edit: false,
                 stack: None,
                 name: Field::default(),
+                images: false,
+                paths: Vec::new(),
+                private: false,
                 repo: Field::default(),
                 branch: field("main"),
                 files: Field::default(),
@@ -944,10 +979,13 @@ impl DockerPlugin {
     fn choose_link_stack(&mut self, project: Option<String>) -> Vec<Request> {
         let project = project.filter(|p| self.projects.iter().any(|known| known.name == *p));
         let copy = project.as_ref().is_some_and(|p| self.env_of(p).is_some());
+        let paths = project.as_ref().and_then(|p| self.image_files(p));
         let Some(link) = self.hooks.link.as_mut().filter(|l| !l.edit) else {
             return Vec::new();
         };
         link.stack = project.clone();
+        link.images &= project.is_some();
+        link.paths = paths.unwrap_or_default();
         link.binds = None;
         link.understood = false;
         link.env = if copy {
@@ -1022,7 +1060,14 @@ impl DockerPlugin {
                 )
                 .into());
         }
-        if !is_repo(link.repo.get()) {
+        if link.images {
+            let input = json!({
+                "project": project, "repo": "", "branch": "", "files": link.paths,
+                "every": link.every, "images": true,
+            });
+            return Ok((project.to_owned(), input.to_string()));
+        }
+        if !address::is_repo(link.repo.get()) {
             return problem("repo");
         }
         if link.branch.get().is_empty() {
@@ -1059,6 +1104,12 @@ impl DockerPlugin {
         if self.hooks.busy() {
             return Vec::new();
         }
+        // Adresse publique tapée après avoir coché « Dépôt privé ».
+        if let Some(link) = self.hooks.link.as_mut().filter(|l| l.private)
+            && let Some(repo) = address::to_ssh(link.repo.get())
+        {
+            link.repo = Field::new(repo);
+        }
         let Some(link) = &self.hooks.link else {
             return Vec::new();
         };
@@ -1072,6 +1123,7 @@ impl DockerPlugin {
             }
         };
         if choice == EnvChoice::Copy
+            && !link.images
             && let Some(file) = self.env_of(&project)
             && let Some(host) = self.host
         {
@@ -1234,6 +1286,18 @@ impl DockerPlugin {
                     "build" => link.build = *value,
                     "pull" => link.pull = *value,
                     "understood" => link.understood = *value,
+                    "private" => {
+                        link.private = *value;
+                        let repo = link.repo.get();
+                        let changed = if *value {
+                            address::to_ssh(repo)
+                        } else {
+                            address::to_https(repo)
+                        };
+                        if let Some(repo) = changed {
+                            link.repo = Field::new(repo);
+                        }
+                    }
                     _ => return None,
                 }
                 Some(Vec::new())
@@ -1281,6 +1345,15 @@ impl DockerPlugin {
                 let project = self.projects.iter().find(|p| p.name == value);
                 let project = project.map(|p| p.name.clone());
                 return self.choose_link_stack(project);
+            }
+            "source" => {
+                let images = value == self.source_label(true);
+                if let Some(link) = self.hooks.link.as_mut().filter(|l| !l.edit) {
+                    link.images = images && link.stack.is_some();
+                    if link.images && link.every < IMAGES_EVERY {
+                        link.every = 0;
+                    }
+                }
             }
             "every" => {
                 let choices = self.every_choices();

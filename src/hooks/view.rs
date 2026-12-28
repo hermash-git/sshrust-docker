@@ -19,6 +19,9 @@ impl DockerPlugin {
 
     pub(super) fn every_choices(&self) -> Vec<u32> {
         let mut choices = EVERY.to_vec();
+        if self.hooks.link.as_ref().is_some_and(|l| l.images) {
+            choices.retain(|e| *e == 0 || *e >= IMAGES_EVERY);
+        }
         // Un réglage fait à la main reste proposé.
         if let Some(link) = &self.hooks.link
             && !choices.contains(&link.every)
@@ -39,6 +42,20 @@ impl DockerPlugin {
                 format!("{} {} h", self.tr("Toutes les", "Every"), m / 60)
             }
             m => format!("{} {m} min", self.tr("Toutes les", "Every")),
+        }
+    }
+
+    pub(super) fn source_label(&self, images: bool) -> &'static str {
+        if images {
+            self.tr(
+                "Ses images seulement, sans Git",
+                "Its images only, without Git",
+            )
+        } else {
+            self.tr(
+                "Toute la stack, depuis un dépôt Git",
+                "The whole stack, from a Git repository",
+            )
         }
     }
 
@@ -183,6 +200,15 @@ impl DockerPlugin {
                 ),
                 self.tr("Désinstaller", "Uninstall"),
             ),
+            Ask::Unlink(project) if self.hooks.linked(project).is_some_and(|s| s.images) => (
+                format!("{} {project} ?", self.tr("Délier", "Unlink")),
+                self.tr(
+                    "Elle continue de tourner et ses fichiers ne changent pas, mais ses images ne sont plus mises à jour. Son historique est effacé et son adresse d'appel ne marche plus.",
+                    "It keeps running and its files do not change, but its images are no longer updated. Its history is erased and its call address stops working.",
+                )
+                .to_owned(),
+                self.tr("Délier", "Unlink"),
+            ),
             Ask::Unlink(project) => (
                 format!("{} {project} ?", self.tr("Délier", "Unlink")),
                 format!(
@@ -200,8 +226,8 @@ impl DockerPlugin {
                     self.tr("Nouveau secret pour", "New secret for")
                 ),
                 self.tr(
-                    "L'ancien ne marche plus tout de suite : les webhooks seront refusés jusqu'à ce que le nouveau soit collé dans le dépôt.",
-                    "The old one stops working at once: webhooks are refused until the new one is pasted in the repository.",
+                    "L'ancien ne marche plus tout de suite : les appels seront refusés jusqu'à ce que le nouveau soit copié là où l'ancien servait.",
+                    "The old one stops working at once: calls are refused until the new one is copied where the old one was used.",
                 )
                 .to_owned(),
                 self.tr("Créer un nouveau secret", "Make a new secret"),
@@ -237,8 +263,8 @@ impl DockerPlugin {
             ),
             text(
                 self.tr(
-                    "Un petit conteneur, le récepteur, lit vos dépôts Git et redéploie les stacks que vous lui reliez : dès que GitHub l'appelle (webhook), ou en regardant le dépôt de temps en temps. Il travaille même quand cette application est fermée.",
-                    "A small container, the receiver, reads your Git repositories and redeploys the stacks you link to it: as soon as GitHub calls it (webhook), or by looking at the repository from time to time. It works even while this application is closed.",
+                    "Un petit conteneur, le récepteur, lit vos dépôts Git et redéploie les stacks que vous lui reliez : dès que GitHub ou GitLab l'appelle (webhook), ou en regardant le dépôt de temps en temps. Il peut aussi mettre à jour les images d'une stack sans dépôt. Il travaille même quand cette application est fermée.",
+                    "A small container, the receiver, reads your Git repositories and redeploys the stacks you link to it: as soon as GitHub or GitLab calls it (webhook), or by looking at the repository from time to time. It can also update the images of a stack without a repository. It works even while this application is closed.",
                 ),
                 TextStyle::Body,
             ),
@@ -435,8 +461,8 @@ impl DockerPlugin {
                 TextStyle::Strong,
             ),
             caption(self.tr(
-                "Celle que GitHub appellera. Votre proxy ou votre tunnel la mène au récepteur ; une seule suffit pour toutes les stacks, avec le chemin ou l'argument que vous voulez : le récepteur reconnaît la stack au secret.",
-                "The one GitHub will call. Your proxy or tunnel leads it to the receiver; a single one serves every stack, with any path or argument you like: the receiver recognises the stack by its secret.",
+                "Celle que GitHub ou GitLab appellera. Votre proxy ou votre tunnel la mène au récepteur ; une seule suffit pour toutes les stacks, avec le chemin ou l'argument que vous voulez : le récepteur reconnaît la stack au secret.",
+                "The one GitHub or GitLab will call. Your proxy or tunnel leads it to the receiver; a single one serves every stack, with any path or argument you like: the receiver recognises the stack by its secret.",
             )),
             self.hooks.address.view(
                 "hook:address".into(),
@@ -468,6 +494,13 @@ impl DockerPlugin {
             "done" => (self.tr("Réussi", "Succeeded"), Tone::Success),
             "failed" if run.step == "git" => (
                 self.tr("Échec : dépôt illisible", "Failed: repository not readable"),
+                Tone::Error,
+            ),
+            "failed" if run.step == "pull" => (
+                self.tr(
+                    "Échec : images non téléchargées",
+                    "Failed: images not downloaded",
+                ),
                 Tone::Error,
             ),
             "failed" => (
@@ -507,8 +540,8 @@ impl DockerPlugin {
                     TextStyle::Strong,
                 ),
                 muted(self.tr(
-                    "« Relier une stack » demande l'adresse d'un dépôt Git et sa branche.",
-                    "\u{201c}Link a stack\u{201d} asks for the address of a Git repository and its branch.",
+                    "« Relier une stack » la redéploie depuis un dépôt Git, ou met seulement ses images à jour.",
+                    "\u{201c}Link a stack\u{201d} redeploys it from a Git repository, or only updates its images.",
                 )),
             ]);
         }
@@ -517,85 +550,105 @@ impl DockerPlugin {
             width,
         };
         let busy = self.hooks.busy();
-        let rows = stacks.iter().map(|s| {
-            let act = |word: &str, icon, label: &str, style| View::Action {
-                id: format!("{word}:{}", s.project),
-                icon,
-                label: label.into(),
-                style,
-                compact: true,
-                enabled: !busy,
-            };
-            let mut last = Vec::new();
-            if s.waiting {
-                last.push(row(vec![status(
-                    self.tr("En attente", "Waiting"),
-                    Tone::Info,
-                )]));
-            } else if let Some(run) = &s.last {
-                let (label, tone) = self.run_state(run);
-                last.push(row(vec![status(label, tone)]));
-            }
-            match &s.last {
-                Some(run) => last.push(caption(self.when(run.at))),
-                None if !s.waiting => last.push(muted(self.tr("Jamais", "Never"))),
-                None => {}
-            }
-            let mut calls = vec![if s.seen > 0 {
-                caption(self.when(s.seen))
-            } else {
-                caption(self.tr("Aucun reçu", "None received"))
-            }];
-            if s.every > 0 {
-                calls.push(caption(format!(
-                    "{} {}",
-                    self.tr("Vérifié :", "Checked:"),
-                    self.every_label(s.every).to_lowercase()
-                )));
-            }
-            GridRow {
-                id: s.project.clone(),
-                cells: vec![
-                    View::Lines {
-                        children: vec![
-                            text(s.project.clone(), TextStyle::Strong),
-                            text(plain_repo(&s.repo), TextStyle::MonoCaption),
-                            caption(format!("{} {}", self.tr("branche", "branch"), s.branch)),
-                        ],
-                    },
-                    View::Lines { children: last },
-                    View::Lines { children: calls },
-                    row(vec![
-                        act(
-                            "hook-deploy",
-                            Icon::Play,
-                            self.tr("Déployer maintenant", "Deploy now"),
-                            ButtonStyle::Primary,
-                        ),
-                        act(
-                            "hook-edit",
-                            Icon::More,
-                            self.tr("Réglages", "Settings"),
-                            ButtonStyle::Secondary,
-                        ),
-                        act(
-                            "hook-renew",
-                            Icon::Key,
-                            self.tr("Nouveau secret", "New secret"),
-                            ButtonStyle::Secondary,
-                        ),
-                        act(
-                            "hook-unlink",
-                            Icon::Trash,
-                            self.tr("Délier", "Unlink"),
-                            ButtonStyle::Ghost,
-                        ),
-                    ]),
-                ],
-                selected: false,
-                checked: None,
-            }
-        });
+        let rows =
+            stacks.iter().map(|s| {
+                let act = |word: &str, icon, label: &str, style| View::Action {
+                    id: format!("{word}:{}", s.project),
+                    icon,
+                    label: label.into(),
+                    style,
+                    compact: true,
+                    enabled: !busy,
+                };
+                let mut last = Vec::new();
+                if s.waiting {
+                    last.push(row(vec![status(
+                        self.tr("En attente", "Waiting"),
+                        Tone::Info,
+                    )]));
+                } else if let Some(run) = &s.last {
+                    let (label, tone) = self.run_state(run);
+                    last.push(row(vec![status(label, tone)]));
+                }
+                match &s.last {
+                    Some(run) => last.push(caption(self.when(run.at))),
+                    None if !s.waiting => last.push(muted(self.tr("Jamais", "Never"))),
+                    None => {}
+                }
+                let mut calls = vec![if s.seen > 0 {
+                    caption(self.when(s.seen))
+                } else {
+                    caption(self.tr("Aucun reçu", "None received"))
+                }];
+                if s.every > 0 {
+                    calls.push(caption(format!(
+                        "{} {}",
+                        self.tr("Vérifié :", "Checked:"),
+                        self.every_label(s.every).to_lowercase()
+                    )));
+                }
+                GridRow {
+                    id: s.project.clone(),
+                    cells: vec![
+                        View::Lines {
+                            children: if s.images {
+                                vec![
+                                    text(s.project.clone(), TextStyle::Strong),
+                                    caption(self.tr(
+                                        "Images seulement, sans Git",
+                                        "Images only, without Git",
+                                    )),
+                                ]
+                            } else {
+                                vec![
+                                    text(s.project.clone(), TextStyle::Strong),
+                                    text(address::plain(&s.repo), TextStyle::MonoCaption),
+                                    caption(format!(
+                                        "{} {}{}",
+                                        self.tr("branche", "branch"),
+                                        s.branch,
+                                        if s.key.is_some() {
+                                            self.tr(", dépôt privé", ", private repository")
+                                        } else {
+                                            ""
+                                        }
+                                    )),
+                                ]
+                            },
+                        },
+                        View::Lines { children: last },
+                        View::Lines { children: calls },
+                        row(vec![
+                            act(
+                                "hook-deploy",
+                                Icon::Play,
+                                self.tr("Déployer maintenant", "Deploy now"),
+                                ButtonStyle::Primary,
+                            ),
+                            act(
+                                "hook-edit",
+                                Icon::More,
+                                self.tr("Réglages", "Settings"),
+                                ButtonStyle::Secondary,
+                            ),
+                            act(
+                                "hook-renew",
+                                Icon::Key,
+                                self.tr("Nouveau secret", "New secret"),
+                                ButtonStyle::Secondary,
+                            ),
+                            act(
+                                "hook-unlink",
+                                Icon::Trash,
+                                self.tr("Délier", "Unlink"),
+                                ButtonStyle::Ghost,
+                            ),
+                        ]),
+                    ],
+                    selected: false,
+                    checked: None,
+                }
+            });
         card(vec![
             View::Grid {
                 id: "hook-stacks".into(),
@@ -702,51 +755,154 @@ impl DockerPlugin {
         out
     }
 
-    fn reveal_view(&self, reveal: &Reveal) -> Vec<View> {
-        let fixed = |id: &str, value: &str| View::Input {
+    /// Valeur à copier.
+    fn to_copy(id: &str, value: &str) -> View {
+        View::Input {
             id: id.into(),
             value: value.into(),
             placeholder: String::new(),
-        };
+        }
+    }
+
+    /// Clé à ajouter au dépôt privé, et où.
+    fn key_steps(&self, repo: &str, key: &str) -> Vec<View> {
         let mut steps = vec![text(
-            self.tr("Dans votre dépôt", "In your repository"),
+            self.tr(
+                "Autoriser le récepteur à lire ce dépôt privé",
+                "Let the receiver read this private repository",
+            ),
             TextStyle::Strong,
         )];
-        match github_page(&reveal.repo) {
-            Some(page) => {
-                steps.push(caption(self.tr(
-                    "1. Ouvrez cette page (Settings › Webhooks › Add webhook)",
-                    "1. Open this page (Settings › Webhooks › Add webhook)",
-                )));
-                steps.push(fixed("hook:page", &page));
-            }
-            None => steps.push(caption(self.tr(
-                "1. Ouvrez ses réglages, partie Webhooks, et ajoutez-en un",
-                "1. Open its settings, Webhooks part, and add one",
-            ))),
+        steps.push(caption(match address::site(repo) {
+            address::Site::GitHub => self.tr(
+                "1. Ouvrez cette page (Settings › Deploy keys › Add deploy key)",
+                "1. Open this page (Settings › Deploy keys › Add deploy key)",
+            ),
+            address::Site::GitLab => self.tr(
+                "1. Ouvrez cette page (Settings › Repository › Deploy keys)",
+                "1. Open this page (Settings › Repository › Deploy keys)",
+            ),
+            address::Site::Other => self.tr(
+                "1. Ouvrez les réglages du dépôt, partie clés de déploiement",
+                "1. Open the settings of the repository, deploy keys part",
+            ),
+        }));
+        if let Some(page) = address::key_page(repo) {
+            steps.push(Self::to_copy("hook:key-page", &page));
         }
         steps.push(caption(self.tr(
-            "2. Payload URL : l'adresse vue d'Internet",
-            "2. Payload URL: the address seen from the Internet",
+            "2. Collez cette clé, sans lui donner le droit d'écrire (write access)",
+            "2. Paste this key, without giving it write access",
         )));
+        steps.push(Self::to_copy("hook:key", key));
+        steps.push(caption(self.tr(
+            "Elle ne lit que ce dépôt et n'est pas secrète : vous la retrouverez dans les réglages de la stack. Sa partie privée reste sur le serveur.",
+            "It only reads this repository and is not secret: you will find it again in the settings of the stack. Its private half stays on the server.",
+        )));
+        steps
+    }
+
+    /// Webhook à ajouter au dépôt.
+    fn webhook_steps(&self, repo: &str, secret: &str) -> Vec<View> {
+        let gitlab = address::site(repo) == address::Site::GitLab;
+        let mut steps = vec![text(
+            self.tr("Déployer à chaque push", "Deploy on every push"),
+            TextStyle::Strong,
+        )];
+        steps.push(caption(match address::site(repo) {
+            address::Site::GitHub => self.tr(
+                "1. Ouvrez cette page (Settings › Webhooks › Add webhook)",
+                "1. Open this page (Settings › Webhooks › Add webhook)",
+            ),
+            address::Site::GitLab => self.tr(
+                "1. Ouvrez cette page (Settings › Webhooks › Add new webhook)",
+                "1. Open this page (Settings › Webhooks › Add new webhook)",
+            ),
+            address::Site::Other => self.tr(
+                "1. Ouvrez les réglages du dépôt, partie Webhooks, et ajoutez-en un",
+                "1. Open the settings of the repository, Webhooks part, and add one",
+            ),
+        }));
+        if let Some(page) = address::webhook_page(repo) {
+            steps.push(Self::to_copy("hook:page", &page));
+        }
+        steps.push(caption(if gitlab {
+            self.tr(
+                "2. URL : l'adresse vue d'Internet",
+                "2. URL: the address seen from the Internet",
+            )
+        } else {
+            self.tr(
+                "2. Payload URL : l'adresse vue d'Internet",
+                "2. Payload URL: the address seen from the Internet",
+            )
+        }));
         steps.push(
             self.hooks
                 .address
                 .view("hook:address".into(), "https://webhook.example.com/roselet"),
         );
-        steps.push(caption(self.tr(
-            "3. Content type : application/json",
-            "3. Content type: application/json",
-        )));
-        steps.push(caption("4. Secret"));
-        steps.push(fixed("hook:secret", &reveal.secret));
-        steps.push(caption(self.tr(
-            "5. Laissez « Just the push event », puis « Add webhook »",
-            "5. Leave \u{201c}Just the push event\u{201d}, then \u{201c}Add webhook\u{201d}",
-        )));
+        if gitlab {
+            steps.push(caption("3. Secret token"));
+            steps.push(Self::to_copy("hook:secret", secret));
+            steps.push(caption(self.tr(
+                "4. Cochez « Push events » seulement, puis « Add webhook »",
+                "4. Tick \u{201c}Push events\u{201d} only, then \u{201c}Add webhook\u{201d}",
+            )));
+        } else {
+            steps.push(caption(self.tr(
+                "3. Content type : application/json",
+                "3. Content type: application/json",
+            )));
+            steps.push(caption("4. Secret"));
+            steps.push(Self::to_copy("hook:secret", secret));
+            steps.push(caption(self.tr(
+                "5. Laissez « Just the push event », puis « Add webhook »",
+                "5. Leave \u{201c}Just the push event\u{201d}, then \u{201c}Add webhook\u{201d}",
+            )));
+        }
+        steps
+    }
+
+    /// Appel simple qui met à jour les images d'une stack sans dépôt.
+    fn call_steps(&self, secret: &str) -> Vec<View> {
+        let given = self.hooks.address.get();
+        let example = "https://webhook.example.com/roselet";
+        let address = if given.is_empty() { example } else { given };
         vec![
-            self.hook_bar(&reveal.project, true, vec![]),
-            View::Notice {
+            text(
+                self.tr("Mettre à jour les images", "Update the images"),
+                TextStyle::Strong,
+            ),
+            caption(self.tr(
+                "Adresse vue d'Internet (Entrée pour compléter la suite)",
+                "Address seen from the Internet (Enter to complete what follows)",
+            )),
+            self.hooks.address.view("hook:address".into(), example),
+            caption(self.tr(
+                "À donner à Docker Hub ou à un autre service qui appelle une adresse (méthode POST)",
+                "For Docker Hub or another service that calls an address (POST method)",
+            )),
+            Self::to_copy("hook:call", &address::with_key(address, secret)),
+            caption(self.tr(
+                "Ou, dans un script : le secret ne passe pas dans l'adresse",
+                "Or, in a script: the secret is not in the address",
+            )),
+            Self::to_copy(
+                "hook:curl",
+                &format!("curl -X POST -H 'Authorization: Bearer {secret}' '{address}'"),
+            ),
+            caption(self.tr(
+                "Cette adresse contient le secret : ne la publiez pas. Elle permet seulement de télécharger les images de cette stack et de remplacer ses services en marche.",
+                "This address holds the secret: do not publish it. It can only download the images of this stack and replace its running services.",
+            )),
+        ]
+    }
+
+    fn reveal_view(&self, reveal: &Reveal) -> Vec<View> {
+        let mut out = vec![self.hook_bar(&reveal.project, true, vec![])];
+        if reveal.secret.is_some() {
+            out.push(View::Notice {
                 tone: Tone::Warning,
                 children: vec![text(
                     self.tr(
@@ -755,20 +911,34 @@ impl DockerPlugin {
                     ),
                     TextStyle::Body,
                 )],
-            },
-            card(steps),
-            muted(self.tr(
+            });
+        }
+        if let Some(key) = &reveal.key {
+            out.push(card(self.key_steps(&reveal.repo, key)));
+        }
+        if let Some(secret) = &reveal.secret {
+            out.push(card(if reveal.repo.is_empty() {
+                self.call_steps(secret)
+            } else {
+                self.webhook_steps(&reveal.repo, secret)
+            }));
+            out.push(muted(self.tr(
                 "Sans webhook, réglez plutôt une vérification régulière dans les réglages de la stack.",
                 "Without a webhook, set a regular check in the settings of the stack instead.",
-            )),
-            row(vec![action(
-                "hook-back",
-                Icon::Check,
-                self.tr("J'ai copié le secret", "I copied the secret"),
-                ButtonStyle::Primary,
-                false,
-            )]),
-        ]
+            )));
+        }
+        out.push(row(vec![action(
+            "hook-back",
+            Icon::Check,
+            if reveal.secret.is_some() {
+                self.tr("J'ai copié le secret", "I copied the secret")
+            } else {
+                self.tr("J'ai ajouté la clé", "I added the key")
+            },
+            ButtonStyle::Primary,
+            false,
+        )]));
+        out
     }
 
     fn link_view(&self, link: &Link) -> Vec<View> {
@@ -799,25 +969,75 @@ impl DockerPlugin {
                 children.push(link.name.view("hook:name".into(), "mon-site"));
             }
         }
-        children.push(caption(self.tr("Dépôt Git", "Git repository")));
-        children.push(
-            link.repo
-                .view("hook:repo".into(), "https://github.com/moi/mon-site"),
-        );
-        children.push(caption(self.tr(
-            "Dépôts publics seulement pour l'instant.",
-            "Public repositories only for now.",
-        )));
-        children.push(caption(self.tr("Branche", "Branch")));
-        children.push(link.branch.view("hook:branch".into(), "main"));
-        children.push(caption(self.tr(
-            "Fichiers compose dans le dépôt, séparés par des virgules (vide : compose.yml ou docker-compose.yml à la racine)",
-            "Compose files inside the repository, separated by commas (empty: compose.yml or docker-compose.yml at the root)",
-        )));
-        children.push(link.files.view("hook:files".into(), "deploy/compose.yml"));
-        children.push(caption(
-            self.tr("Vérifier aussi le dépôt", "Also check the repository"),
-        ));
+        if link.edit || link.stack.is_some() {
+            children.push(caption(self.tr("Ce qui est mis à jour", "What is updated")));
+            children.push(if link.edit {
+                text(self.source_label(link.images), TextStyle::Body)
+            } else {
+                View::Select {
+                    id: "hook:source".into(),
+                    options: [false, true].map(|i| self.source_label(i).into()).into(),
+                    selected: Some(self.source_label(link.images).into()),
+                }
+            });
+        }
+        if link.images {
+            self.images_fields(link, &mut children);
+        } else {
+            self.git_fields(link, &mut children);
+        }
+        let mut out = vec![self.hook_bar(&title, true, vec![])];
+        let key = self.hooks.linked(link.name.get()).filter(|_| link.edit);
+        if let Some(stack) = key
+            && let Some(key) = &stack.key
+        {
+            out.push(card(self.key_steps(&stack.repo, key)));
+        }
+        let warning = link
+            .stack
+            .as_ref()
+            .filter(|_| !link.images)
+            .and_then(|stack| self.binds_view(link, stack));
+        // Les dossiers de la stack en place sont connus et l'utilisateur a lu ce qui change.
+        let ready = match (&link.stack, &link.binds) {
+            _ if link.images => !link.paths.is_empty(),
+            (Some(_), None) => false,
+            (Some(_), Some(binds)) => binds.is_empty() || link.understood,
+            _ => true,
+        };
+        children.extend(warning);
+        children.push(View::Action {
+            id: "hook-link-save".into(),
+            icon: Icon::Check,
+            label: if self.hooks.busy() {
+                self.tr("En cours…", "In progress…")
+            } else if link.edit {
+                self.tr("Enregistrer", "Save")
+            } else {
+                self.tr("Relier", "Link")
+            }
+            .into(),
+            style: ButtonStyle::Primary,
+            compact: false,
+            enabled: ready && !self.hooks.busy(),
+        });
+        children.push(caption(if link.images {
+            self.tr(
+                "Rien ne change tout de suite : ce sera au prochain appel, ou avec « Déployer maintenant ».",
+                "Nothing changes right away: that comes with the next call, or with \u{201c}Deploy now\u{201d}.",
+            )
+        } else {
+            self.tr(
+                "Rien n'est déployé tout de suite : ce sera au prochain push, ou avec « Déployer maintenant ».",
+                "Nothing is deployed right away: that comes with the next push, or with \u{201c}Deploy now\u{201d}.",
+            )
+        }));
+        out.push(card(children));
+        out
+    }
+
+    fn every_field(&self, link: &Link, label: &str, children: &mut Vec<View>) {
+        children.push(caption(label));
         children.push(View::Select {
             id: "hook:every".into(),
             options: self
@@ -827,6 +1047,61 @@ impl DockerPlugin {
                 .collect(),
             selected: Some(self.every_label(link.every)),
         });
+    }
+
+    fn images_fields(&self, link: &Link, children: &mut Vec<View>) {
+        children.push(text(
+            self.tr(
+                "À chaque appel, les images sont téléchargées à nouveau et les services en marche dont l'image a changé sont remplacés. Un service arrêté le reste.",
+                "On every call, the images are downloaded again and the running services whose image changed are replaced. A stopped service stays stopped.",
+            ),
+            TextStyle::Body,
+        ));
+        children.push(caption(self.tr(
+            "Fichiers compose sur le serveur, laissés comme ils sont",
+            "Compose files on the server, left as they are",
+        )));
+        children.push(if link.paths.is_empty() {
+            muted(self.tr("Aucun fichier connu", "No known file"))
+        } else {
+            View::Lines {
+                children: link
+                    .paths
+                    .iter()
+                    .map(|p| text(p.as_str(), TextStyle::MonoCaption))
+                    .collect(),
+            }
+        });
+        let label = self.tr("Vérifier aussi les images", "Also check the images");
+        self.every_field(link, label, children);
+    }
+
+    fn git_fields(&self, link: &Link, children: &mut Vec<View>) {
+        children.push(caption(self.tr("Dépôt Git", "Git repository")));
+        children.push(
+            link.repo
+                .view("hook:repo".into(), "https://github.com/moi/mon-site"),
+        );
+        children.push(View::Toggle {
+            id: "hook:private".into(),
+            label: self.tr("Dépôt privé", "Private repository").into(),
+            value: link.private,
+        });
+        if link.private {
+            children.push(caption(self.tr(
+                "Le récepteur le lira avec une clé faite pour cette stack, donnée après l'enregistrement. Si votre serveur Git n'utilise pas le port 22, écrivez ssh://git@serveur:port/moi/mon-site.git.",
+                "The receiver will read it with a key made for this stack, given once saved. If your Git server does not use port 22, write ssh://git@server:port/me/my-site.git.",
+            )));
+        }
+        children.push(caption(self.tr("Branche", "Branch")));
+        children.push(link.branch.view("hook:branch".into(), "main"));
+        children.push(caption(self.tr(
+            "Fichiers compose dans le dépôt, séparés par des virgules (vide : compose.yml ou docker-compose.yml à la racine)",
+            "Compose files inside the repository, separated by commas (empty: compose.yml or docker-compose.yml at the root)",
+        )));
+        children.push(link.files.view("hook:files".into(), "deploy/compose.yml"));
+        let label = self.tr("Vérifier aussi le dépôt", "Also check the repository");
+        self.every_field(link, label, children);
         children.push(View::Toggle {
             id: "hook:build".into(),
             label: self
@@ -880,39 +1155,6 @@ impl DockerPlugin {
                 marks: Vec::new(),
             });
         }
-        let mut out = vec![self.hook_bar(&title, true, vec![])];
-        let warning = link
-            .stack
-            .as_ref()
-            .and_then(|stack| self.binds_view(link, stack));
-        // Les dossiers de la stack en place sont connus et l'utilisateur a lu ce qui change.
-        let ready = match (&link.stack, &link.binds) {
-            (Some(_), None) => false,
-            (Some(_), Some(binds)) => binds.is_empty() || link.understood,
-            _ => true,
-        };
-        children.extend(warning);
-        children.push(View::Action {
-            id: "hook-link-save".into(),
-            icon: Icon::Check,
-            label: if self.hooks.busy() {
-                self.tr("En cours…", "In progress…")
-            } else if link.edit {
-                self.tr("Enregistrer", "Save")
-            } else {
-                self.tr("Relier", "Link")
-            }
-            .into(),
-            style: ButtonStyle::Primary,
-            compact: false,
-            enabled: ready && !self.hooks.busy(),
-        });
-        children.push(caption(self.tr(
-            "Rien n'est déployé tout de suite : ce sera au prochain push, ou avec « Déployer maintenant ».",
-            "Nothing is deployed right away: that comes with the next push, or with \u{201c}Deploy now\u{201d}.",
-        )));
-        out.push(card(children));
-        out
     }
 
     /// La stack en place va changer de dossier : ce qu'elle risque de ne plus trouver.
