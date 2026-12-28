@@ -1,8 +1,8 @@
 //! Onglet Réseaux : liste, conteneurs reliés, création et nettoyage.
 
+use roselet_plugin_sdk::api::{ButtonStyle, Icon, Request, TextStyle, View};
+use roselet_plugin_sdk::view::{muted, text};
 use serde_json::{Value, json};
-use sshrust_plugin_sdk::api::{ButtonStyle, Icon, Request, TextStyle, View};
-use sshrust_plugin_sdk::view::{muted, text};
 
 use crate::resources::{Ask, Filter, Job, MAX_ROWS, Task, grid, lines, mono};
 use crate::{Container, DockerPlugin, action, caption, is_container_ref, is_safe_name, short};
@@ -431,7 +431,7 @@ mod tests {
     use super::*;
     use crate::Tab;
     use crate::containers::tests::{calls, click, container, opened, page, reply, ui};
-    use sshrust_plugin_sdk::api::{Request, UiEvent};
+    use roselet_plugin_sdk::api::{Request, UiEvent};
 
     fn tab() -> DockerPlugin {
         let (mut plugin, _) = opened(&json!([]));

@@ -3,11 +3,11 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use serde_json::Value;
-use sshrust_plugin_sdk::api::{
+use roselet_plugin_sdk::api::{
     ButtonStyle, GridColumn, GridRow, Icon, Request, TabItem, TextStyle, Tone, UiEvent, View,
 };
-use sshrust_plugin_sdk::view::{muted, row, text};
+use roselet_plugin_sdk::view::{muted, row, text};
+use serde_json::Value;
 
 use crate::form::Field;
 use crate::{Container, DockerPlugin, Tab, action, caption, daemon_message, size};

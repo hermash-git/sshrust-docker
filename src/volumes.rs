@@ -3,9 +3,9 @@
 
 use std::collections::BTreeMap;
 
+use roselet_plugin_sdk::api::{ButtonStyle, Icon, Request, TextStyle, View};
+use roselet_plugin_sdk::view::text;
 use serde_json::{Value, json};
-use sshrust_plugin_sdk::api::{ButtonStyle, Icon, Request, TextStyle, View};
-use sshrust_plugin_sdk::view::text;
 
 use crate::detail::date;
 use crate::resources::{Ask, Filter, Job, MAX_ROWS, Task, grid, lines, mono};
@@ -441,7 +441,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::Tab;
     use crate::containers::tests::{calls, click, container, opened, page, reply, ui};
-    use sshrust_plugin_sdk::api::UiEvent;
+    use roselet_plugin_sdk::api::UiEvent;
 
     pub(crate) fn tab() -> DockerPlugin {
         let (mut plugin, _) = opened(&json!([]));
@@ -466,8 +466,8 @@ pub(crate) mod tests {
         let mut db = container("d1", "db", "exited", "Exited (0) 2 days ago", "");
         db["Mounts"] =
             json!([{"Type": "volume", "Name": "pgdata"}, {"Type": "bind", "Name": "nas"}]);
-        let mut helper = container("h1", "sshrust-browse-nas", "running", "Up", "");
-        helper["Labels"] = json!({"sshrust.browse": "nas"});
+        let mut helper = container("h1", "roselet-browse-nas", "running", "Up", "");
+        helper["Labels"] = json!({"roselet.browse": "nas"});
         helper["Mounts"] = json!([{"Type": "volume", "Name": "nas"}]);
         reply(
             &mut plugin,

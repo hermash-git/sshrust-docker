@@ -5,9 +5,9 @@
 //! ce qui venait de SON image est retiré, pour que la nouvelle image donne ses propres
 //! valeurs (PATH, commande, étiquettes…).
 
+use roselet_plugin_sdk::api::{ButtonStyle, Icon, TextStyle, Tone, View};
+use roselet_plugin_sdk::view::{card, muted, row, text};
 use serde_json::{Map, Value, json};
-use sshrust_plugin_sdk::api::{ButtonStyle, Icon, TextStyle, Tone, View};
-use sshrust_plugin_sdk::view::{card, muted, row, text};
 
 use crate::{action, caption, is_container_ref, is_safe_name, short};
 
@@ -17,7 +17,7 @@ pub const RESTARTS: [&str; 4] = ["no", "always", "unless-stopped", "on-failure"]
 /// Docker refuse une limite plus basse.
 const MIN_MEMORY: i64 = 6 * 1024 * 1024;
 
-/// Champ de texte. `shown` est la valeur donnée à SSHRUST : elle ne suit pas la frappe
+/// Champ de texte. `shown` est la valeur donnée à Roselet : elle ne suit pas la frappe
 /// (sinon une frappe rapide perdrait des lettres).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Field {
@@ -38,7 +38,7 @@ impl Field {
         self.typed.trim()
     }
 
-    /// Valeur à donner à SSHRUST pour ce champ.
+    /// Valeur à donner à Roselet pour ce champ.
     pub fn shown(&self) -> &str {
         &self.shown
     }

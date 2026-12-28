@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use sshrust_plugin_sdk::api::Tone;
+use roselet_plugin_sdk::api::Tone;
 
 /// Ports de bases de données et de services sans protection par défaut.
 const PRIVATE_PORTS: [u16; 13] = [
@@ -16,7 +16,7 @@ const PRIVATE_PORTS: [u16; 13] = [
 ];
 
 /// Problèmes d'une même sorte au plus : la vérification tourne à chaque frappe, et le calcul
-/// d'un plugin est compté par SSHRUST.
+/// d'un plugin est compté par Roselet.
 const MAX_EACH: usize = 50;
 
 /// Correction proposée.

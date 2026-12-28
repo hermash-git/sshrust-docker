@@ -1,7 +1,7 @@
 use super::*;
 use crate::containers::tests::{calls, click, page, reply, timer, ui};
-use sshrust_plugin_sdk::Plugin;
-use sshrust_plugin_sdk::api::{Event, Response};
+use roselet_plugin_sdk::Plugin;
+use roselet_plugin_sdk::api::{Event, Response};
 
 const LS: &str = r#"[{"Name":"site","Status":"running(1)","ConfigFiles":"/srv/site/compose.yml"}]"#;
 const FOUND: &str =

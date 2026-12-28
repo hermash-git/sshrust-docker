@@ -5,9 +5,9 @@
 //! nouveau prend son nom et démarre, et l'ancien n'est supprimé qu'une fois le nouveau encore
 //! en marche après quelques secondes. Tout refus de Docker en route remet l'ancien en place.
 
+use roselet_plugin_sdk::api::{ButtonStyle, Icon, Request, TextStyle, Tone, View};
+use roselet_plugin_sdk::view::{row, text};
 use serde_json::Value;
-use sshrust_plugin_sdk::api::{ButtonStyle, Icon, Request, TextStyle, Tone, View};
-use sshrust_plugin_sdk::view::{row, text};
 
 use crate::form::{Form, Plan, with_tag};
 use crate::pull::Pull;
@@ -599,9 +599,9 @@ mod tests {
     use super::*;
     use crate::containers::tests::{calls, click, container, opened, page, reply, timer, ui};
     use crate::form::tests::{image, inspect};
+    use roselet_plugin_sdk::Plugin;
+    use roselet_plugin_sdk::api::{Event, Response, UiEvent};
     use serde_json::json;
-    use sshrust_plugin_sdk::Plugin;
-    use sshrust_plugin_sdk::api::{Event, Response, UiEvent};
 
     const OLD: &str = "aaaaaaaaaaaa1111";
 

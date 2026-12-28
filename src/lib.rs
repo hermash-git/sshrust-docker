@@ -1,8 +1,8 @@
-//! Plugin Docker de SSHRUST (étapes 28b et 28c) : conteneurs, images, volumes, réseaux et
+//! Plugin Docker de Roselet (étapes 28b et 28c) : conteneurs, images, volumes, réseaux et
 //! projets compose des hôtes où l'utilisateur a permis Docker, shell dans un conteneur.
 //!
 //! Le plugin ne voit ni adresse ni secret : il envoie des requêtes de l'API Docker Engine
-//! (méthode, chemin, corps) que SSHRUST vérifie puis fait passer par SA connexion SSH. Tout ce
+//! (méthode, chemin, corps) que Roselet vérifie puis fait passer par SA connexion SSH. Tout ce
 //! qui vient du serveur (noms, identifiants) est revérifié avant d'entrer dans un chemin.
 
 mod browse;
@@ -24,13 +24,13 @@ mod volumes;
 
 use std::collections::BTreeMap;
 
-use serde_json::Value;
-use sshrust_plugin_sdk::Plugin;
-use sshrust_plugin_sdk::api::{
+use roselet_plugin_sdk::Plugin;
+use roselet_plugin_sdk::api::{
     ButtonStyle, ComposeAction, Event, Icon, Permission, Request, Response, TabItem, TextStyle,
     Tone, UiEvent, View,
 };
-use sshrust_plugin_sdk::view::{column, muted, row, text};
+use roselet_plugin_sdk::view::{column, muted, row, text};
+use serde_json::Value;
 
 use deploy::Deploy;
 use detail::Detail;
@@ -108,7 +108,7 @@ pub struct Project {
 pub struct DockerPlugin {
     english: bool,
     granted: Vec<Permission>,
-    /// Hôtes où Docker est permis (ordre de SSHRUST) et leurs noms quand on les connaît.
+    /// Hôtes où Docker est permis (ordre de Roselet) et leurs noms quand on les connaît.
     hosts: Vec<u64>,
     names: BTreeMap<u64, String>,
     host: Option<u64>,
@@ -604,7 +604,7 @@ impl DockerPlugin {
     }
 
     fn view(&self) -> View {
-        // Pas de titre : l’en-tête de SSHRUST porte déjà le nom du plugin.
+        // Pas de titre : l’en-tête de Roselet porte déjà le nom du plugin.
         let mut page = Vec::new();
         if !self.can(Permission::Docker) || self.hosts.is_empty() {
             page.push(text(
@@ -648,8 +648,8 @@ impl DockerPlugin {
         page.push(row(top));
         let Some(_) = self.host else {
             page.push(muted(self.tr(
-                "Choisissez un hôte : SSHRUST s'y connecte (clé d'hôte et mot de passe comme pour un terminal).",
-                "Choose a host: SSHRUST connects to it (host key and password as for a terminal).",
+                "Choisissez un hôte : Roselet s'y connecte (clé d'hôte et mot de passe comme pour un terminal).",
+                "Choose a host: Roselet connects to it (host key and password as for a terminal).",
             )));
             return column(page);
         };
@@ -871,7 +871,7 @@ impl Plugin for DockerPlugin {
     }
 }
 
-sshrust_plugin_sdk::plugin!(DockerPlugin);
+roselet_plugin_sdk::plugin!(DockerPlugin);
 
 fn action(
     id: impl Into<String>,
@@ -910,7 +910,7 @@ fn quiet(requests: Vec<Request>) -> Response {
 }
 
 /// Nom de projet compose tel que Docker l'accepte (`[a-z0-9][a-z0-9_-]*`, 128 au plus) :
-/// SSHRUST refuserait les autres.
+/// Roselet refuserait les autres.
 pub fn is_project_name(name: &str) -> bool {
     let mut chars = name.chars();
     name.len() <= 128
@@ -920,7 +920,7 @@ pub fn is_project_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
 }
 
-/// Nom ou id de conteneur accepté par SSHRUST pour `docker_shell`.
+/// Nom ou id de conteneur accepté par Roselet pour `docker_shell`.
 pub fn is_container_ref(name: &str) -> bool {
     let mut chars = name.chars();
     name.len() <= 128
@@ -1084,7 +1084,7 @@ pub fn size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sshrust_plugin_sdk::api::HostInfo;
+    use roselet_plugin_sdk::api::HostInfo;
 
     fn init(plugin: &mut DockerPlugin, hosts: Vec<u64>) -> Response {
         plugin.tab = Tab::Containers;
@@ -1398,7 +1398,7 @@ mod tests {
     }
 
     #[test]
-    fn the_shell_button_asks_sshrust_for_a_shell_in_a_running_container() {
+    fn the_shell_button_asks_roselet_for_a_shell_in_a_running_container() {
         let mut plugin = DockerPlugin::default();
         init(&mut plugin, vec![4]);
         let opened = plugin.handle(Event::Open {

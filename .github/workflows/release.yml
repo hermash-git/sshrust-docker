@@ -1,6 +1,6 @@
 # Builds, names, signs and publishes the plugin when a tag `vX.Y.Z` is pushed.
 # Needs the repository secret MINISIGN_SECRET_KEY (minisign key WITHOUT password, see README).
-# SSHRUST installs from the latest release: <id>-<version>.wasm and <id>-<version>.toml,
+# Roselet installs from the latest release: <id>-<version>.wasm and <id>-<version>.toml,
 # each with its .minisig whose trusted comment names the file.
 name: release
 
@@ -50,7 +50,7 @@ jobs:
           sudo apt-get update && sudo apt-get install -y minisign
           key="$RUNNER_TEMP/minisign.key"
           (umask 077 && printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key")
-          # Default trusted comment: "timestamp:… file:<name> hashed" (SSHRUST checks the name).
+          # Default trusted comment: "timestamp:… file:<name> hashed" (Roselet checks the name).
           for f in dist/*.wasm dist/*.toml; do minisign -S -s "$key" -m "$f" < /dev/null; done
           rm -f "$key"
           ls -l dist

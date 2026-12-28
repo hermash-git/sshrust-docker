@@ -22,6 +22,6 @@ fi
 dir="$base/$app/plugins/docker"
 mkdir -p "$dir"
 cp plugin.toml "$dir/plugin.toml"
-cp target/wasm32-unknown-unknown/release/sshrust_plugin_docker.wasm "$dir/plugin.wasm"
+cp target/wasm32-unknown-unknown/release/roselet_plugin_docker.wasm "$dir/plugin.wasm"
 echo "Installed in $dir"
 echo "Open the app > Plugins > Refresh, then authorise the plugin."

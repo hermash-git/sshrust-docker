@@ -3,9 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use roselet_plugin_sdk::api::{ButtonStyle, Icon, Request, TextStyle, Tone, View};
+use roselet_plugin_sdk::view::{muted, text};
 use serde_json::Value;
-use sshrust_plugin_sdk::api::{ButtonStyle, Icon, Request, TextStyle, Tone, View};
-use sshrust_plugin_sdk::view::{muted, text};
 
 use crate::detail::date;
 use crate::form::{is_image_ref, join_command, with_tag};
@@ -678,8 +678,8 @@ impl DockerPlugin {
             vec![
                 self.res.input("pull", "nginx:1.27"),
                 caption(self.tr(
-                    "Sans étiquette : « latest ». SSHRUST n'envoie aucun identifiant : un registre privé refusera.",
-                    "Without a tag: \u{201c}latest\u{201d}. SSHRUST sends no credentials, so a private registry will refuse.",
+                    "Sans étiquette : « latest ». Roselet n'envoie aucun identifiant : un registre privé refusera.",
+                    "Without a tag: \u{201c}latest\u{201d}. Roselet sends no credentials, so a private registry will refuse.",
                 )),
                 action(
                     "res-pull",
@@ -1013,9 +1013,9 @@ mod tests {
     use super::*;
     use crate::Tab;
     use crate::containers::tests::{calls, click, container, opened, page, reply, ui};
+    use roselet_plugin_sdk::Plugin;
+    use roselet_plugin_sdk::api::{Event, Response, UiEvent};
     use serde_json::json;
-    use sshrust_plugin_sdk::Plugin;
-    use sshrust_plugin_sdk::api::{Event, Response, UiEvent};
 
     fn list() -> Value {
         json!([

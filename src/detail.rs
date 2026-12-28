@@ -3,11 +3,11 @@
 
 use std::collections::BTreeSet;
 
-use serde_json::{Value, json};
-use sshrust_plugin_sdk::api::{
+use roselet_plugin_sdk::api::{
     ButtonStyle, GridColumn, GridRow, Icon, Request, TabItem, TextStyle, Tone, UiEvent, View,
 };
-use sshrust_plugin_sdk::view::{card, muted, row, text};
+use roselet_plugin_sdk::view::{card, muted, row, text};
+use serde_json::{Value, json};
 
 use crate::containers::memory_text;
 use crate::form::{self, Field, Form, RESTARTS};
@@ -21,7 +21,7 @@ pub const MAX_LOG_LINES: usize = 500;
 pub const LOG_TAILS: [u32; 4] = [100, 200, 500, 50];
 /// Lignes au plus dans les tableaux de la fiche.
 const MAX_ROWS: usize = 200;
-/// Caractères au plus par texte : SSHRUST arrête un plugin qui en dessine un trop long.
+/// Caractères au plus par texte : Roselet arrête un plugin qui en dessine un trop long.
 const MAX_TEXT: usize = 4000;
 const MASK: &str = "••••••••";
 const STREAMS: [&str; 3] = ["stdout + stderr", "stdout", "stderr"];
@@ -1661,8 +1661,8 @@ mod tests {
     use super::*;
     use crate::containers::tests::{calls, click, container, opened, page, reply, ui};
     use crate::form::tests::inspect;
-    use sshrust_plugin_sdk::Plugin;
-    use sshrust_plugin_sdk::api::{Event, Response};
+    use roselet_plugin_sdk::Plugin;
+    use roselet_plugin_sdk::api::{Event, Response};
 
     #[test]
     fn log_lines_are_cleaned_filtered_and_frozen() {

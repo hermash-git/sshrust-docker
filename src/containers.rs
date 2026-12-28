@@ -3,11 +3,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use serde_json::Value;
-use sshrust_plugin_sdk::api::{
+use roselet_plugin_sdk::api::{
     ButtonStyle, GridColumn, GridRow, Icon, Request, TabItem, TextStyle, Tone, UiEvent, View,
 };
-use sshrust_plugin_sdk::view::{card, muted, row, text};
+use roselet_plugin_sdk::view::{card, muted, row, text};
+use serde_json::Value;
 
 use crate::{
     Container, DockerPlugin, Tab, action, caption, daemon_message, is_container_ref, size, status,
@@ -15,7 +15,7 @@ use crate::{
 
 /// Conteneurs dessinés au plus : une page est limitée à 5 000 éléments.
 const MAX_ROWS: usize = 150;
-/// Demandes de statistiques ou d'actions en même temps (SSHRUST en permet 16 en tout).
+/// Demandes de statistiques ou d'actions en même temps (Roselet en permet 16 en tout).
 const PARALLEL: usize = 4;
 /// Valeurs gardées pour chaque courbe.
 const HISTORY: usize = 60;
@@ -325,7 +325,7 @@ struct Jobs {
 pub(crate) struct List {
     filter: Filter,
     search: String,
-    /// Valeur donnée au champ de recherche. Elle ne suit PAS la frappe : SSHRUST garde le
+    /// Valeur donnée au champ de recherche. Elle ne suit PAS la frappe : Roselet garde le
     /// texte tapé tant qu'elle ne change pas (sinon une frappe rapide perdrait des lettres).
     search_shown: String,
     /// Groupes repliés.
@@ -560,7 +560,7 @@ impl DockerPlugin {
             .collect()
     }
 
-    /// SSHRUST demande confirmation puis ouvre un onglet terminal ; rien ne revient ici. Le
+    /// Roselet demande confirmation puis ouvre un onglet terminal ; rien ne revient ici. Le
     /// nom (« web ») plutôt que l'id de 64 caractères : c'est lui que l'utilisateur reconnaît.
     pub(crate) fn shell(&self, container: &Container) -> Vec<Request> {
         let name = if is_container_ref(&container.name) {
@@ -1263,8 +1263,8 @@ impl DockerPlugin {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use sshrust_plugin_sdk::Plugin;
-    use sshrust_plugin_sdk::api::{Event, Permission, Response};
+    use roselet_plugin_sdk::Plugin;
+    use roselet_plugin_sdk::api::{Event, Permission, Response};
 
     pub(crate) fn container(
         id: &str,
@@ -1411,7 +1411,7 @@ pub(crate) mod tests {
             id: calls(&tick)[0].0.clone(),
             error: Some("connection lost".into()),
         });
-        // Aucune nouvelle demande : SSHRUST ne redemande pas un mot de passe en boucle.
+        // Aucune nouvelle demande : Roselet ne redemande pas un mot de passe en boucle.
         assert!(failed.requests.is_empty());
         assert!(page(&failed).contains("connection lost"));
     }

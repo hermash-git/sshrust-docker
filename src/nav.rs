@@ -1,7 +1,7 @@
 //! Pages visitées : la flèche « Retour » d'une fiche ramène à la page d'où l'on vient, même dans
 //! un autre onglet, et pas toujours à la liste de l'onglet affiché.
 
-use sshrust_plugin_sdk::api::{Request, UiEvent};
+use roselet_plugin_sdk::api::{Request, UiEvent};
 
 use crate::{DockerPlugin, Tab};
 

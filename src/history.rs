@@ -1,11 +1,11 @@
-//! Déploiements d'une stack : ceux lancés depuis SSHRUST (retenus par hôte, sans leur sortie)
+//! Déploiements d'une stack : ceux lancés depuis Roselet (retenus par hôte, sans leur sortie)
 //! et l'âge des conteneurs en place. Docker ne garde aucun historique : pour un déploiement
 //! fait par un autre outil, seule la date de création des conteneurs reste.
 //!
 //! Un plugin n'a pas d'horloge : l'heure est celle du serveur (`/info`), dans son fuseau.
 
+use roselet_plugin_sdk::api::ComposeAction;
 use serde_json::{Value, json};
-use sshrust_plugin_sdk::api::ComposeAction;
 
 /// Lancements retenus par hôte.
 const MAX_PAST: usize = 300;
@@ -19,7 +19,7 @@ pub struct Clock {
     pub offset: i64,
 }
 
-/// Commande lancée depuis SSHRUST, terminée.
+/// Commande lancée depuis Roselet, terminée.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Past {
     pub project: String,
@@ -156,7 +156,7 @@ fn word(action: ComposeAction) -> Option<&'static str> {
     })
 }
 
-/// Texte retenu par SSHRUST : ni sortie de commande, ni contenu de fichier.
+/// Texte retenu par Roselet : ni sortie de commande, ni contenu de fichier.
 pub fn save(past: &[Past]) -> String {
     let list: Vec<Value> = past
         .iter()

@@ -1,17 +1,17 @@
 //! Stacks compose : liste, fichiers `compose` et `.env` modifiables, vérification avec
 //! corrections, enregistrement protégé contre l'écrasement, déploiement suivi en direct.
 //!
-//! SSHRUST lit et écrit les fichiers (permission `docker.files`) et n'accepte que ceux de la
+//! Roselet lit et écrit les fichiers (permission `docker.files`) et n'accepte que ceux de la
 //! stack. Chaque enregistrement porte l'empreinte du fichier lu : s'il a changé sur le serveur,
 //! rien n'est écrit et l'utilisateur choisit.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use sshrust_plugin_sdk::api::{
+use roselet_plugin_sdk::api::{
     ButtonStyle, ComposeAction, ComposeDraft, ComposeOption, EditorMark, GridColumn, GridRow, Icon,
     Language, Permission, Request, StackPlace, TabItem, TextStyle, Tone, UiEvent, View,
 };
-use sshrust_plugin_sdk::view::{button, card, muted, row, text};
+use roselet_plugin_sdk::view::{button, card, muted, row, text};
 
 use serde_json::Value;
 
@@ -25,10 +25,10 @@ use crate::{
 
 /// Problèmes et variables affichés au plus.
 const MAX_SHOWN: usize = 20;
-/// Taille d'un fichier dans l'éditeur (la même que SSHRUST).
+/// Taille d'un fichier dans l'éditeur (la même que Roselet).
 const MAX_FILE: usize = 60 * 1024;
 /// Au-delà (tous les fichiers de la stack), pas de vérification pendant la frappe : le calcul
-/// d'un plugin est compté par SSHRUST, qui l'arrêterait. Docker vérifie toujours.
+/// d'un plugin est compté par Roselet, qui l'arrêterait. Docker vérifie toujours.
 const MAX_LIVE: usize = 24 * 1024;
 /// Lignes différentes montrées au plus en cas de conflit.
 const MAX_DIFF: usize = 60;
@@ -36,10 +36,10 @@ const MAX_DIFF: usize = 60;
 const MAX_RUNS: usize = 12;
 /// Lancements passés montrés pour une stack.
 const MAX_PAST_SHOWN: usize = 100;
-/// Paires de lignes comparées au plus pour les trouver (calcul compté par SSHRUST).
+/// Paires de lignes comparées au plus pour les trouver (calcul compté par Roselet).
 const MAX_COMPARED: usize = 250_000;
 
-/// Réponse de SSHRUST : le dossier du fichier n'existe pas ici.
+/// Réponse de Roselet : le dossier du fichier n'existe pas ici.
 const MISSING: &str = "no such folder on this server";
 
 const OPTIONS: [(ComposeOption, &str); 4] = [
@@ -67,7 +67,7 @@ struct File {
     /// Le chemin est celui d'un conteneur : le vrai fichier.
     place: Option<StackPlace>,
     env: bool,
-    /// Numéro unique : l'éditeur gardé par SSHRUST n'est jamais celui d'un autre fichier.
+    /// Numéro unique : l'éditeur gardé par Roselet n'est jamais celui d'un autre fichier.
     number: u64,
     state: FileState,
     text: String,
@@ -322,7 +322,7 @@ pub(crate) struct Stacks {
     /// Dernière commande des stacks refermées, peut-être encore en cours.
     runs: Vec<Run>,
     pub(crate) clock: Option<Clock>,
-    /// Commandes lancées depuis SSHRUST sur cet hôte, la plus récente d'abord.
+    /// Commandes lancées depuis Roselet sur cet hôte, la plus récente d'abord.
     past: Vec<Past>,
     past_asked: bool,
     /// Réponse arrivée : la liste peut être complétée sans rien écraser.
@@ -386,7 +386,7 @@ impl DockerPlugin {
         let mut sets: Vec<Vec<String>> = Vec::new();
         for container in mine {
             let set = config_paths(&container.config_files);
-            // SSHRUST n'ouvre que les fichiers donnés par `compose ls`.
+            // Roselet n'ouvre que les fichiers donnés par `compose ls`.
             let known = set.iter().all(|f| project.files.contains(f));
             if !set.is_empty() && known && !sets.contains(&set) {
                 sets.push(set);
@@ -402,7 +402,7 @@ impl DockerPlugin {
     fn stack_files(&mut self, project: &Project) -> Vec<File> {
         let mut files = Vec::new();
         if self.can(Permission::DockerFiles) {
-            // SSHRUST n'ouvre que ces noms.
+            // Roselet n'ouvre que ces noms.
             let yaml = |f: &&String| f.ends_with(".yml") || f.ends_with(".yaml");
             let mut paths: Vec<String> = project.files.iter().filter(yaml).cloned().collect();
             if let Some(first) = project.files.first()
@@ -654,7 +654,7 @@ impl DockerPlugin {
         } else {
             Vec::new()
         };
-        // Comme SSHRUST la lance : aux vrais emplacements, et sans les fichiers introuvables
+        // Comme Roselet la lance : aux vrais emplacements, et sans les fichiers introuvables
         // quand Docker peut s'en passer.
         let by_name = matches!(action, ComposeAction::Down | ComposeAction::Restart);
         let lost = stack
@@ -753,8 +753,8 @@ impl DockerPlugin {
             ),
             (
                 "sudo asks for a password",
-                "Fichier réservé à root : SSHRUST a besoin du mot de passe sudo pour l’ouvrir. Cliquez sur Actualiser pour le donner.",
-                "File reserved to root: SSHRUST needs the sudo password to open it. Click Refresh to give it.",
+                "Fichier réservé à root : Roselet a besoin du mot de passe sudo pour l’ouvrir. Cliquez sur Actualiser pour le donner.",
+                "File reserved to root: Roselet needs the sudo password to open it. Click Refresh to give it.",
             ),
             (
                 MISSING,
@@ -763,8 +763,8 @@ impl DockerPlugin {
             ),
             (
                 "several containers have a file at this path",
-                "Plusieurs conteneurs ont un fichier à cet endroit : SSHRUST ne peut pas savoir lequel est le bon.",
-                "Several containers have a file at this path: SSHRUST cannot tell which one is right.",
+                "Plusieurs conteneurs ont un fichier à cet endroit : Roselet ne peut pas savoir lequel est le bon.",
+                "Several containers have a file at this path: Roselet cannot tell which one is right.",
             ),
             (
                 "not a regular file",
@@ -1270,7 +1270,7 @@ impl DockerPlugin {
         if !matches!(file.state, FileState::Ready | FileState::Conflict) {
             return;
         }
-        // Au-delà, l'éditeur de SSHRUST refuserait le texte.
+        // Au-delà, l'éditeur de Roselet refuserait le texte.
         if let Some((text, line)) = lint::apply(&file.text, &fix)
             && text.len() <= MAX_FILE
         {
@@ -2438,8 +2438,8 @@ fn line_of(message: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use sshrust_plugin_sdk::Plugin as _;
-    use sshrust_plugin_sdk::api::{Event, Response};
+    use roselet_plugin_sdk::Plugin as _;
+    use roselet_plugin_sdk::api::{Event, Response};
 
     use super::*;
 

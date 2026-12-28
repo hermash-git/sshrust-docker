@@ -1,18 +1,18 @@
 //! Parcourir un volume. L'API de Docker ne sait pas lister un volume : un petit conteneur
 //! temporaire le monte en lecture seule, et deux commandes fixes y lisent un dossier ou le
 //! début d'un fichier. Il n'a ni réseau ni droit d'écrire, et disparaît à la fermeture, ou
-//! tout seul après dix minutes si SSHRUST est coupé.
+//! tout seul après dix minutes si Roselet est coupé.
 
+use roselet_plugin_sdk::api::{ButtonStyle, Icon, Request, TextStyle, Tone, UiEvent, View};
+use roselet_plugin_sdk::view::{muted, row, text};
 use serde_json::{Value, json};
-use sshrust_plugin_sdk::api::{ButtonStyle, Icon, Request, TextStyle, Tone, UiEvent, View};
-use sshrust_plugin_sdk::view::{muted, row, text};
 
 use crate::history::day;
 use crate::pull::Pull;
 use crate::resources::{MAX_ROWS, encode, grid, mono};
 use crate::{DockerPlugin, action, caption, daemon_message, is_safe_name, size};
 
-pub(crate) const LABEL: &str = "sshrust.browse";
+pub(crate) const LABEL: &str = "roselet.browse";
 const IMAGE: &str = "busybox:latest";
 const LIFETIME: &str = "600";
 /// Entrées lues au plus dans un dossier, octets et lignes au plus d'un fichier.
@@ -569,8 +569,8 @@ impl DockerPlugin {
                             TextStyle::Strong,
                         ),
                         muted(self.tr(
-                            "SSHRUST lance un conteneur temporaire, sans réseau, qui ne peut que lire ce volume. Ni busybox ni alpine n'est sur ce serveur : télécharger busybox (quelques Mo) ?",
-                            "SSHRUST starts a temporary container, without network, that can only read this volume. Neither busybox nor alpine is on this server: download busybox (a few MB)?",
+                            "Roselet lance un conteneur temporaire, sans réseau, qui ne peut que lire ce volume. Ni busybox ni alpine n'est sur ce serveur : télécharger busybox (quelques Mo) ?",
+                            "Roselet starts a temporary container, without network, that can only read this volume. Neither busybox nor alpine is on this server: download busybox (a few MB)?",
                         )),
                         row(vec![action(
                             "browse-pull",
@@ -724,8 +724,8 @@ mod tests {
     use super::*;
     use crate::containers::tests::{calls, click, page, reply, ui};
     use crate::volumes::tests::tab;
-    use sshrust_plugin_sdk::Plugin;
-    use sshrust_plugin_sdk::api::{Event, Response};
+    use roselet_plugin_sdk::Plugin;
+    use roselet_plugin_sdk::api::{Event, Response};
 
     const FOLDER: &str = "=ok\r\n81a4 12 1766000000 ./notes.txt\r\n41ed 4096 1766000000 ./sub dir\r\na1ff 5 1766000000 ./link\r\nn'importe quoi\r\n";
 

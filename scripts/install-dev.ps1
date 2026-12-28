@@ -21,6 +21,6 @@ if (-not (Test-Content $new) -and (Test-Content $old)) { $data = $old }
 $dir = Join-Path $data "plugins\docker"
 New-Item -ItemType Directory -Force $dir | Out-Null
 Copy-Item "plugin.toml" (Join-Path $dir "plugin.toml") -Force
-Copy-Item "target\wasm32-unknown-unknown\release\sshrust_plugin_docker.wasm" (Join-Path $dir "plugin.wasm") -Force
+Copy-Item "target\wasm32-unknown-unknown\release\roselet_plugin_docker.wasm" (Join-Path $dir "plugin.wasm") -Force
 Write-Host "Installed in $dir"
 Write-Host "Open the app > Plugins > Refresh, then authorise the plugin."

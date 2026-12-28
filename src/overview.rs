@@ -3,11 +3,11 @@
 
 use std::collections::VecDeque;
 
-use serde_json::{Value, json};
-use sshrust_plugin_sdk::api::{
+use roselet_plugin_sdk::api::{
     ButtonStyle, Icon, Request, TabItem, TextStyle, Tone, UiEvent, View,
 };
-use sshrust_plugin_sdk::view::{row, text};
+use roselet_plugin_sdk::view::{row, text};
+use serde_json::{Value, json};
 
 use crate::browse::LABEL;
 use crate::containers::{Health, memory_text};
@@ -273,9 +273,9 @@ pub(crate) struct Overview {
     /// sinon un conteneur tué par manque de mémoire disparaîtrait des problèmes entre-temps.
     stale: bool,
     line: String,
-    /// Flux SSHRUST qui porte l'activité.
+    /// Flux Roselet qui porte l'activité.
     stream: Option<String>,
-    /// Suivi arrêté : jamais relancé sans un geste de l'utilisateur, sinon SSHRUST se
+    /// Suivi arrêté : jamais relancé sans un geste de l'utilisateur, sinon Roselet se
     /// reconnecterait en boucle.
     ended: Option<String>,
 }
@@ -1167,8 +1167,8 @@ impl DockerPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sshrust_plugin_sdk::Plugin;
-    use sshrust_plugin_sdk::api::{Event, Permission, Response};
+    use roselet_plugin_sdk::Plugin;
+    use roselet_plugin_sdk::api::{Event, Permission, Response};
 
     use crate::containers::tests::{calls, click, page, reply};
 

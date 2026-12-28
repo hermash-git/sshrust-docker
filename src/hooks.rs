@@ -10,12 +10,12 @@ mod address;
 mod tests;
 mod view;
 
-use serde_json::{Value, json};
-use sshrust_plugin_sdk::api::{
+use roselet_plugin_sdk::api::{
     ButtonStyle, GridColumn, GridRow, Icon, Language, Permission, Request, TextStyle, Tone,
     UiEvent, View,
 };
-use sshrust_plugin_sdk::view::{card, muted, row, text};
+use roselet_plugin_sdk::view::{card, muted, row, text};
+use serde_json::{Value, json};
 
 use crate::form::Field;
 use crate::pull::Pull;

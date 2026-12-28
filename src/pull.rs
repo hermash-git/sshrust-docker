@@ -3,9 +3,9 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use roselet_plugin_sdk::api::{ButtonStyle, Icon, Request, TextStyle, Tone, View};
+use roselet_plugin_sdk::view::text;
 use serde_json::Value;
-use sshrust_plugin_sdk::api::{ButtonStyle, Icon, Request, TextStyle, Tone, View};
-use sshrust_plugin_sdk::view::text;
 
 use crate::form::with_tag;
 use crate::{DockerPlugin, action, caption, size};
@@ -30,7 +30,7 @@ struct Layer {
 pub struct Pull {
     pub image: String,
     pub host: u64,
-    /// Flux SSHRUST qui porte l'avancement.
+    /// Flux Roselet qui porte l'avancement.
     pub id: String,
     /// Conteneurs qui utilisaient l'ancienne image au départ.
     pub users: Vec<String>,
