@@ -3083,6 +3083,26 @@ mod tests {
     }
 
     #[test]
+    fn the_mouse_buttons_ask_before_leaving_unsaved_changes() {
+        let mut plugin = opened();
+        write_in_editor(&mut plugin, "services: {}\n");
+        for back in [true, true, false] {
+            plugin.handle(Event::Navigate { back });
+            let shown = page(&mut plugin);
+            assert!(shown.contains("Quitter sans enregistrer"));
+            assert_eq!(editor(&plugin.view()).unwrap().1, "services: {}\n");
+        }
+        click(&mut plugin, "stack-leave-yes");
+        assert!(plugin.stacks.open.is_none());
+        // « Suivant » relit la stack sur le serveur : l'abandon reste un abandon.
+        let forward = plugin.handle(Event::Navigate { back: false });
+        assert_eq!(plugin.stacks.open_name(), Some("web"));
+        assert!(!reads(&forward).is_empty() && !plugin.stack_dirty());
+        plugin.handle(Event::Navigate { back: true });
+        assert!(plugin.stacks.open.is_none());
+    }
+
+    #[test]
     fn a_long_file_is_only_checked_by_docker() {
         let mut plugin = opened();
         let long = format!("{COMPOSE}{}", "# commentaire\n".repeat(3000));

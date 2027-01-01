@@ -34,15 +34,15 @@ dependencies = [
 
 [[package]]
 name = "roselet-plugin-api"
-version = "0.5.0"
-source = "git+https://github.com/hermash-git/Roselet?tag=v0.5.0#82c18d0c21b69ff5e965a04c43543c54a4e0078d"
+version = "0.6.0"
+source = "git+https://github.com/hermash-git/Roselet?rev=4f05aab252fdb97baa6b66ac15309ebee2cc30ea#4f05aab252fdb97baa6b66ac15309ebee2cc30ea"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "roselet-plugin-docker"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "roselet-plugin-sdk",
  "serde_json",
@@ -50,8 +50,8 @@ dependencies = [
 
 [[package]]
 name = "roselet-plugin-sdk"
-version = "0.5.0"
-source = "git+https://github.com/hermash-git/Roselet?tag=v0.5.0#82c18d0c21b69ff5e965a04c43543c54a4e0078d"
+version = "0.6.0"
+source = "git+https://github.com/hermash-git/Roselet?rev=4f05aab252fdb97baa6b66ac15309ebee2cc30ea#4f05aab252fdb97baa6b66ac15309ebee2cc30ea"
 dependencies = [
  "roselet-plugin-api",
  "serde_json",

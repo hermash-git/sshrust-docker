@@ -47,6 +47,11 @@ impl Field {
         self.typed = value.to_owned();
     }
 
+    /// Texte tapé, pas encore enregistré.
+    pub fn is_changed(&self) -> bool {
+        self.typed != self.shown
+    }
+
     /// Le champ quitte l'écran : il reviendra avec le texte tapé.
     pub fn park(&mut self) {
         self.shown = self.typed.clone();

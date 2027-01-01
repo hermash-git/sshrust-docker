@@ -300,6 +300,16 @@ impl Hooks {
         self.open
     }
 
+    /// Formulaire, réglages ou question à l'écran, ou secret montré une seule fois.
+    pub(crate) fn is_typing(&self) -> bool {
+        self.link.is_some() || self.setting || self.reveal.is_some() || self.ask.is_some()
+    }
+
+    /// Historique d'une stack affiché à la place de la liste.
+    pub(crate) fn shows_past(&self) -> bool {
+        self.past.is_some()
+    }
+
     pub(crate) fn close(&mut self) {
         self.open = false;
         self.park();

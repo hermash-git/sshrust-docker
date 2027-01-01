@@ -148,6 +148,8 @@ pub struct DockerPlugin {
     deploy: Option<Deploy>,
     /// Pages visitées, la dernière à la fin.
     trail: Vec<nav::Page>,
+    /// Pages quittées par un retour, pour « suivant ».
+    ahead: Vec<nav::Page>,
     /// Requête en cours par usage : une réponse plus ancienne est ignorée.
     waiting: BTreeMap<&'static str, String>,
     seq: u64,
@@ -300,6 +302,7 @@ impl DockerPlugin {
         self.stacks = stacks::Stacks::default();
         self.hooks = hooks::Hooks::default();
         self.trail.clear();
+        self.ahead.clear();
         self.detail = None;
         self.form = None;
         self.waiting.clear();
@@ -599,6 +602,7 @@ impl DockerPlugin {
         Response {
             view: Some(self.view()),
             requests,
+            history: Some(self.history()),
             ..Default::default()
         }
     }
@@ -763,6 +767,7 @@ impl Plugin for DockerPlugin {
                 Vec::new()
             }
             Event::Ui(ui) => self.on_ui(ui),
+            Event::Navigate { back } => self.navigate(back),
             Event::DockerReply { id, status, body } => {
                 if let Some(requests) = self.deploy_reply(&id, Ok((status, &body))) {
                     return self.respond(requests);

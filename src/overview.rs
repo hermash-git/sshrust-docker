@@ -1500,6 +1500,50 @@ mod tests {
     }
 
     #[test]
+    fn the_mouse_buttons_follow_the_same_path_both_ways() {
+        use crate::nav::Page;
+        use roselet_plugin_sdk::api::History;
+        let (mut plugin, open) = home();
+        reply(&mut plugin, &asked(&open, "/containers/json"), 200, &list());
+        let go = |plugin: &mut DockerPlugin, back| {
+            plugin.handle(Event::Navigate { back }).history.unwrap()
+        };
+        let is = |back, forward| History { back, forward };
+        let card = Page::Container("bbbbbbbbbbbb2222".into());
+        // Première page : le bouton est laissé à Roselet.
+        assert_eq!(plugin.history(), is(false, false));
+        let (id, value) = ("tab".into(), Tab::Containers.id().into());
+        plugin.handle(Event::Ui(UiEvent::Select { id, value }));
+        let (id, row) = ("group:taches".into(), "bbbbbbbbbbbb2222".into());
+        plugin.handle(Event::Ui(UiEvent::Row { id, row }));
+        assert_eq!(plugin.history(), is(true, false));
+
+        assert_eq!(go(&mut plugin, true), is(true, true));
+        assert_eq!(plugin.current_page(), Page::List(Tab::Containers));
+        assert_eq!(go(&mut plugin, true), is(false, true));
+        assert_eq!(plugin.current_page(), Page::List(Tab::Overview));
+        assert_eq!(go(&mut plugin, true), is(false, true));
+        assert_eq!(go(&mut plugin, false), is(true, true));
+        assert_eq!(go(&mut plugin, false), is(true, false));
+        assert_eq!(plugin.current_page(), card);
+
+        // La flèche de la fiche compte aussi comme un retour ; aller ailleurs oublie la suite.
+        click(&mut plugin, "close");
+        assert_eq!(plugin.history(), is(true, true));
+        let (id, value) = ("tab".into(), Tab::Networks.id().into());
+        plugin.handle(Event::Ui(UiEvent::Select { id, value }));
+        assert_eq!(plugin.history(), is(true, false));
+
+        // Un formulaire ouvert retient les deux boutons, et garde la saisie.
+        click(&mut plugin, "res-new");
+        assert_eq!(go(&mut plugin, true), is(true, true));
+        assert!(plugin.res.panel.is_some() && plugin.tab == Tab::Networks);
+        click(&mut plugin, "res-panel-close");
+        go(&mut plugin, true);
+        assert_eq!(plugin.tab, Tab::Containers);
+    }
+
+    #[test]
     fn cleaning_starts_in_the_right_tab() {
         let (mut plugin, open) = home();
         reply(&mut plugin, &asked(&open, "/containers/json"), 200, &list());

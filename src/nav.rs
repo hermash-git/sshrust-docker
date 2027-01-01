@@ -1,7 +1,8 @@
 //! Pages visitées : la flèche « Retour » d'une fiche ramène à la page d'où l'on vient, même dans
-//! un autre onglet, et pas toujours à la liste de l'onglet affiché.
+//! un autre onglet, et pas toujours à la liste de l'onglet affiché. Les boutons « précédent » et
+//! « suivant » de la souris suivent le même chemin (API 0.6).
 
-use roselet_plugin_sdk::api::{Request, UiEvent};
+use roselet_plugin_sdk::api::{History, Request, UiEvent};
 
 use crate::{DockerPlugin, Tab};
 
@@ -24,6 +25,12 @@ pub(crate) fn is_back(event: &UiEvent) -> bool {
         if matches!(id.as_str(), "close" | "hook-close" | "stack-close" | "stack-leave-yes" | "res-back"))
 }
 
+fn remember(pages: &mut Vec<Page>, page: Page) {
+    pages.push(page);
+    let extra = pages.len().saturating_sub(MAX_TRAIL);
+    pages.drain(..extra);
+}
+
 impl DockerPlugin {
     pub(crate) fn current_page(&self) -> Page {
         match self.tab {
@@ -44,11 +51,16 @@ impl DockerPlugin {
             return Vec::new();
         }
         if !back {
-            self.trail.push(from);
-            let extra = self.trail.len().saturating_sub(MAX_TRAIL);
-            self.trail.drain(..extra);
+            remember(&mut self.trail, from);
+            self.ahead.clear();
             return Vec::new();
         }
+        remember(&mut self.ahead, from.clone());
+        self.go_back(from)
+    }
+
+    /// Revient à la dernière page retenue, autre que `from`, qui existe encore.
+    fn go_back(&mut self, from: Page) -> Vec<Request> {
         while let Some(page) = self.trail.pop() {
             if page == from || !self.exists(&page) {
                 continue;
@@ -57,6 +69,64 @@ impl DockerPlugin {
                 break;
             }
             return self.show_page(page);
+        }
+        Vec::new()
+    }
+
+    /// Pages que les boutons de la souris peuvent atteindre. Une saisie en cours garde les deux :
+    /// le bouton ne fait alors rien, au lieu de quitter le plugin.
+    pub(crate) fn history(&self) -> History {
+        let here = self.current_page();
+        let busy = self.is_typing();
+        let any = |pages: &[Page]| pages.iter().any(|p| *p != here && self.exists(p));
+        History {
+            back: busy || !matches!(here, Page::List(_)) || any(&self.trail),
+            forward: busy || any(&self.ahead),
+        }
+    }
+
+    /// Un formulaire est ouvert, ou un secret montré une seule fois : rien ne doit l'effacer.
+    fn is_typing(&self) -> bool {
+        match self.current_page() {
+            Page::Hooks => self.hooks.is_typing(),
+            Page::Container(_) => {
+                self.form.is_some() || self.detail.as_ref().is_some_and(|d| d.is_typing())
+            }
+            Page::List(Tab::Containers) => self.form.is_some(),
+            _ => self.res.panel.is_some(),
+        }
+    }
+
+    /// Bouton « précédent » ou « suivant » de la souris.
+    pub(crate) fn navigate(&mut self, back: bool) -> Vec<Request> {
+        if self.is_typing() {
+            return Vec::new();
+        }
+        let from = self.current_page();
+        // « Précédent » sur une fiche = sa flèche « Retour », avec les mêmes questions.
+        let close = match &from {
+            Page::Stack(_) if back || self.stack_dirty() => Some("stack-close"),
+            Page::Hooks if back && self.hooks.shows_past() => Some("hook-back"),
+            Page::Hooks if back => Some("hook-close"),
+            Page::Container(_) if back => Some("close"),
+            Page::Resource(..) if back => Some("res-back"),
+            _ => None,
+        };
+        if let Some(id) = close {
+            return self.on_ui(UiEvent::Click { id: id.into() });
+        }
+        if back {
+            let requests = self.go_back(from.clone());
+            if self.current_page() != from {
+                remember(&mut self.ahead, from);
+            }
+            return requests;
+        }
+        while let Some(page) = self.ahead.pop() {
+            if page != from && self.exists(&page) {
+                remember(&mut self.trail, from);
+                return self.show_page(page);
+            }
         }
         Vec::new()
     }

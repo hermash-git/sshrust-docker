@@ -403,6 +403,13 @@ impl Detail {
         }
     }
 
+    /// Réglage tapé, pas encore appliqué.
+    pub(crate) fn is_typing(&self) -> bool {
+        [&self.name, &self.memory, &self.cpus]
+            .iter()
+            .any(|field| field.is_changed())
+    }
+
     /// Nouvel état lu : les champs des réglages ne changent que si le serveur a changé.
     fn set_info(&mut self, json: &Value) {
         let info = Info::read(json);
